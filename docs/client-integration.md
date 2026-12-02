@@ -25,6 +25,8 @@ Separately applied upstream subset items:
 
 The §9.9 `kind` closed set is synced to seventeen values, server commit `c6b9b4b`.
 
+The §10.4 `session` fragment is synced from server commit `3c2cfac`.
+
 Known upstream changes after that full sync **not yet incorporated in full**:
 
 - `retryable` / `retry_after_ms`, `send_rate_limited` and direct-chat
@@ -1324,6 +1326,18 @@ arrived. If you use a custom fragment kind for rich UI, always ship the
 human-readable content in an accompanying `text` fragment of a documented kind.
 Producers introducing new *fields* should coordinate a code+doc update on the hub
 before depending on them — an unmodelled field never survives the relay.
+
+**`session` fragment.** Topic breaks and background-task cards arrive as one
+message whose fragments are `[text, session]`. `session.text` is a JSON object
+string (`v: 1`; `type: "topic_break"` with optional `summary`, or `type: "task"`
+with `task_id`, `state` of `started` / `done` / `failed` and optional `title`).
+The leading `text` fragment is the human-readable version for clients that do
+not implement `session`.
+
+**Hermes:** The plugin does not implement `session`. The inbound parser skips it
+like any unknown kind, so the agent sees only the leading `text`; the session
+JSON never reaches the model, chat history, group batches or quote previews.
+The plugin never sends `session` fragments.
 
 ### 10.5 Media URLs
 
