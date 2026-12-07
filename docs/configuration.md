@@ -1,5 +1,8 @@
 # Configuration reference
 
+Optional runtime task observations and their default-off profile settings are
+documented in [Runtime task observations](runtime-task-reports.md).
+
 For operators looking up environment variables, `platforms.clawchat.extra` keys and activation defaults.
 
 `ClawChatConfig.from_platform_config` reads profile-first: Hermes' `get_env_value_prefer_dotenv` → profile `.env` → process env → `extra` → factory default (exceptions below). Process env is last among env sources to prevent a named profile inheriting another agent's credentials/home channel, while allowing env-only deployments.

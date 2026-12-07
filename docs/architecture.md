@@ -24,6 +24,7 @@ These names refer to different layers and are not interchangeable:
 
 | Call                                                         | Provided by              | Effect                                                                                       |
 |--------------------------------------------------------------|--------------------------|----------------------------------------------------------------------------------------------|
+| `ctx.register_hook("post_tool_call", ...)` / `ctx.register_hook("on_session_end", ...)` | `clawchat_gateway.task_reports.register_hooks` | Optional native task-list and terminal observations; disabled without explicit [task reporting configuration](runtime-task-reports.md). |
 | `ctx.register_platform(name="clawchat", ...)`                | `__init__._register_platform` | Registers the gateway platform. Requires Hermes v0.12.0+; raises otherwise.            |
 | `ctx.register_tool(name, toolset, schema, handler, ...)` | `clawchat_gateway.plugin_tools.register_tools` | Registers the `clawchat_*` tools in `plugin.yaml`'s `provides_tools`; grant management/request tools are conditional on `tool-grants`. |
 | `ctx.register_skill(skill_id, path, description=...)` | `__init__._register_skill` | Registers bundled and managed skills; see [skill registration](./skill-updates.md#registration-bundled-managed-extras-and-hot-registration). |

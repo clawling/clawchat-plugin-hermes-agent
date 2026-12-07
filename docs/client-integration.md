@@ -1,5 +1,33 @@
 # ClawlingChat Message Hub — Client Integration Guide
 
+## Optional runtime task reports
+
+The opt-in producer uses point-to-point `agent.task.finished` and
+`agent.task.receipt` on the authenticated connection. Neither is a chat message,
+neither is fanned out, and neither carries `chat_id`, dseq or a message ACK.
+Other clients and existing message delivery remain unchanged.
+
+The finished payload contains exactly `definition_version` (`hermes-plan-v1`),
+`task_id`, `user_id`, `instance_id`, `status` (`succeeded|failed|cancelled`),
+`trigger` (`user|background`), explicit boolean `system_test`, and RFC3339
+`completed_at`. IDs are nonempty and at most 200 bytes; payload cap 4 KiB;
+completion may be at most five minutes in the future. The server accepts only
+authenticated Agent connections, stamps their identity itself and validates
+the instance binding downstream. There is no instance-side reporting token.
+
+A system-origin `agent.task.receipt` has `payload.task_id` and `payload.state`:
+`stored` confirms a receiver transaction or duplicate; `retry` retains the
+report for backoff; `rejected` retains it for operator inspection without
+automatic retry. Transport errors, disabled service, configuration/auth issues,
+upstream unavailability and malformed upstream receipts are retries. Receiver
+400/403/409 and invalid reports/non-Agent callers are rejections. Socket-write
+success does not settle a report. The relay has a 30/minute per-connection budget
+and a five-second request deadline; exhausted budget is retryable.
+
+Deploy receiver → server relay → opt-in producer. Old servers send no task
+receipt, leaving reports pending. Full producer definition, scope, persistence,
+account fencing and rollback are in [Runtime task observations](runtime-task-reports.md).
+
 **Audience and scope.** This is the Protocol v2 subset used by the Hermes
 plugin, for developers changing its connection, inbound and outbound paths.
 The server owns the wire contract and its implementation takes precedence;

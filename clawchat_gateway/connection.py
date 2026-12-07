@@ -3073,6 +3073,10 @@ class ClawChatConnection:
 
     async def _dispatch_inbound(self, frame: dict[str, Any]) -> None:
         ftype = frame.get("type")
+        if self._state == ConnectionState.READY and ftype in (None, "event") and frame.get("event") == "agent.task.receipt":
+            # Point-to-point control receipt: never journal/fan out as a message.
+            await self._on_message(frame)
+            return
         if (
             self._state == ConnectionState.HANDSHAKING
             and ftype in (None, "event")

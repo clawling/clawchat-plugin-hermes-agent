@@ -1732,6 +1732,19 @@ class ClawChatAdapter(BasePlatformAdapter):
         return False
 
     async def _on_state_change(self, state: ConnectionState) -> None:
+        reports = getattr(self, "_task_reports", None)
+        if reports is not None:
+            reports.stop()
+        if state == ConnectionState.READY:
+            from clawchat_gateway.task_reports import TaskReports
+            try:
+                if reports is None or reports.account != self._account_id():
+                    self._task_reports = TaskReports.configured(self._account_id(), getattr(self, "_store", None))
+                if self._task_reports is not None:
+                    self._task_reports.start(self._connection, self._account_id)
+            except Exception:
+                self._task_reports = None
+                logger.warning("task reporting unavailable; chat connection remains active")
         if state in {ConnectionState.DISCONNECTED, ConnectionState.RECONNECTING,
                      ConnectionState.AUTH_FAILED, ConnectionState.SUSPENDED,
                      ConnectionState.SUPERSEDED, ConnectionState.CLOSED}:
@@ -3718,6 +3731,13 @@ class ClawChatAdapter(BasePlatformAdapter):
         return True
 
     async def _on_message(self, frame: dict[str, Any]) -> object | None:
+        if frame.get("event") == "agent.task.receipt":
+            reports = getattr(self, "_task_reports", None)
+            sender, payload = frame.get("sender"), frame.get("payload")
+            if (reports is not None and reports.account == self._account_id() and isinstance(sender, dict)
+                    and sender.get("id") == "system" and isinstance(payload, dict)):
+                reports.receipt(payload.get("task_id"), payload.get("state"))
+            return
         # ANY inbound frame naming this chat is authoritative proof the server
         # can still route into it — stronger evidence than the error frame that
         # put it under gate. Cleared BEFORE the self-echo drop below on purpose:
@@ -6324,6 +6344,12 @@ class ClawChatAdapter(BasePlatformAdapter):
         from clawchat_gateway.turn_grants import release_turn
 
         nonce = str(getattr(getattr(event, "source", None), "message_id", "") or "")
+        reports = getattr(self, "_task_reports", None)
+        if reports is not None and reports.account == self._account_id():
+            try:
+                reports.finish(nonce, getattr(outcome, "name", str(outcome)).upper())
+            except Exception:
+                logger.warning("task report remains unconfirmed after processing")
         activities = getattr(self, "_history_activity_markers", {})
         activity = getattr(event, "_clawchat_history_activity", None) or activities.get(nonce)
         finish_activity(event, activity)
@@ -10292,7 +10318,20 @@ class ClawChatAdapter(BasePlatformAdapter):
 
     async def _send_final_reply_frame(self, frame: dict, chat_id: str, content: str) -> bool:
         try:
-            return await self._connection.send_frame(frame, wait_for_ack=True)
+            sent = await self._connection.send_frame(frame, wait_for_ack=True)
+            reports = getattr(self, "_task_reports", None)
+            if sent and reports is not None and reports.account == self._account_id() and content.strip():
+                from clawchat_gateway.turn_attachments import current_nonce
+                from clawchat_gateway.turn_grants import bound_snapshot
+                nonce = current_nonce()
+                snapshot = bound_snapshot(nonce)
+                if (snapshot is not None and snapshot.chat_id == chat_id
+                        and not self._is_noop_response_text(content) and not self._is_runtime_status_text(content)):
+                    try:
+                        reports.delivered(nonce)
+                    except Exception:
+                        logger.warning("task result acceptance could not be persisted")
+            return sent
         except MessageError as exc:
             # The host can recover any failed delivery, including a negative ack.
             # Keep content identity because recovery may mint a different wire id.

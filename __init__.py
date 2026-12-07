@@ -920,4 +920,6 @@ def register(ctx) -> None:
     _register_llm_context_debug_hooks(ctx)
     _register_session_usage_hook(ctx)
     _register_host_tools_guard(ctx)
+    from clawchat_gateway.task_reports import register_hooks as register_task_report_hooks
+    register_task_report_hooks(ctx)
     ctx.register_hook("pre_gateway_dispatch", _clawchat_pre_gateway_dispatch)
