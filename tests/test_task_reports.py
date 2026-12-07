@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -11,13 +12,15 @@ from test_tool_grants_hook import host, context
 
 @pytest.fixture
 def task(tmp_path, host):
-    reporter = reports.TaskReports(tmp_path / "reports.sqlite", "usr_agent", "cas-example", "usr_owner", system_test=False)
-    snapshot = turns.register_turn(account_id="usr_agent", chat_id="cnv_example", speakers=("usr_owner",),
+    reporter = reports.TaskReports(tmp_path / "reports.sqlite", "usr_agentfixture01", "cas-example", "usr_ownerfixture01", system_test=False)
+    snapshot = turns.register_turn(account_id=reporter.account, chat_id="cnv_example", speakers=(reporter.owner,),
         grants={}, session_key="test-task", owner_side=True, owner_verified=True, trigger="owner_dm")
+    reporter.bind(snapshot.nonce)
     with host(**context(snapshot)):
         turns.bind_turn(snapshot.nonce, "session", "turn")
         yield reporter, snapshot
     turns.release_turn(snapshot.nonce)
+    reporter.unbind(snapshot.nonce)
     reporter.stop()
 
 
@@ -138,7 +141,7 @@ async def test_real_adapter_final_send_processing_and_control_receipt(task, monk
     monkeypatch.setattr(a._connection, "send_frame", accepted)
     plan(); terminal()
     with delivery_turn(s.nonce, r.account, s.chat_id):
-        assert await a._send_final_reply_frame({}, s.chat_id, "visible result")
+        assert await a._send_final_reply_frame({}, s.chat_id, "visible result", task_result=True)
     event = SimpleNamespace(source=SimpleNamespace(message_id=s.nonce,chat_id=s.chat_id), text="work",raw_message={})
     await a.on_processing_complete(event, "SUCCESS")
     payload, = r.pending()
@@ -146,3 +149,70 @@ async def test_real_adapter_final_send_processing_and_control_receipt(task, monk
     await a._connection._dispatch_inbound({"version":"2","event":"agent.task.receipt","sender":{"id":"system"},
                                           "payload":{"task_id":payload["task_id"],"state":"stored"}})
     assert r.pending() == []
+
+
+def test_old_execution_cannot_write_into_replacement_reporter(task):
+    r, s = task
+    replacement = reports.TaskReports(r.path, r.account, "other-instance", r.owner)
+    assert not replacement.bind(s.nonce)
+    plan(); terminal(); r.delivered(s.nonce); r.finish(s.nonce, "SUCCESS")
+    assert len(r.pending()) == 1
+    assert replacement.pending() == []
+    r.unbind(s.nonce)
+    plan()
+    assert replacement.pending() == []
+
+
+def test_progress_before_runtime_terminal_does_not_confirm_final_result(task):
+    r, s = task
+    plan()
+    r.delivered(s.nonce)  # Progress accepted while the task was still running.
+    terminal()
+    r.finish(s.nonce, "SUCCESS")
+    assert not r.pending()
+
+
+@pytest.mark.parametrize("previous", ["", "old-agent"])
+async def test_ready_uses_new_connection_identity_before_creating_reporter(task, monkeypatch, previous):
+    from clawchat_gateway.adapter import ClawChatAdapter
+    from clawchat_gateway.connection import ConnectionState
+    a = ClawChatAdapter({})
+    a._clawchat_config = replace(a._clawchat_config,user_id=previous)
+    a._connection._cfg = replace(a._clawchat_config,user_id="new-agent")
+    seen=[]
+    tracker=SimpleNamespace(account="new-agent",start=lambda conn,account:seen.append(("start",account())))
+    monkeypatch.setattr(reports.TaskReports,"configured",lambda account,store:seen.append(account) or tracker)
+    for name in ("_schedule_owner_metadata_refresh","_schedule_activation_bootstrap","_schedule_liveware_sample",
+                 "_schedule_memory_migration_hint","_spawn_group_settings_refresh","_spawn_permissions_refresh"):
+        monkeypatch.setattr(a,name,lambda *args:None)
+    async def noop(): pass
+    monkeypatch.setattr(a,"_schedule_reconnect_conversation_refresh",noop)
+    await a._on_state_change(ConnectionState.READY)
+    assert seen == ["new-agent",("start","new-agent")]
+
+
+async def test_local_cross_service_delivery_and_retry(task):
+    endpoint = os.environ.get("TASK_REPORT_E2E_WS", "")
+    if not endpoint:
+        pytest.skip("opt-in local authenticated relay/receiver harness")
+    assert endpoint.startswith("ws://127.0.0.1:")
+    import websockets
+    r, s = task
+    plan(); terminal(); r.delivered(s.nonce); r.finish(s.nonce,"SUCCESS")
+    payload, = r.pending()
+    async with websockets.connect(endpoint, additional_headers={"Authorization":"Bearer placeholder-agent-token"}) as ws:
+        async def send(frame, **kwargs):
+            await ws.send(json.dumps(frame))
+            return True
+        r.start(SimpleNamespace(send_frame=send),lambda:r.account)
+        try:
+            receipt = json.loads(await asyncio.wait_for(ws.recv(),10))
+            assert receipt["payload"] == {"task_id":payload["task_id"],"state":"stored"}
+            r.receipt(**receipt["payload"])
+            assert not r.pending()
+            # A lost receipt followed by an identical retry is still stored once.
+            await send({"version":"2","event":"agent.task.finished","payload":payload})
+            receipt = json.loads(await asyncio.wait_for(ws.recv(),10))
+            assert receipt["payload"]["state"] == "stored"
+        finally:
+            r.stop()

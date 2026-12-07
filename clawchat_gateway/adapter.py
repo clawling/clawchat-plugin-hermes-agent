@@ -1732,6 +1732,8 @@ class ClawChatAdapter(BasePlatformAdapter):
         return False
 
     async def _on_state_change(self, state: ConnectionState) -> None:
+        if state == ConnectionState.READY:
+            self._clawchat_config = self._connection.config
         reports = getattr(self, "_task_reports", None)
         if reports is not None:
             reports.stop()
@@ -1753,7 +1755,6 @@ class ClawChatAdapter(BasePlatformAdapter):
         if state == ConnectionState.AUTH_FAILED:
             self._auth_failed = True
         if state == ConnectionState.READY:
-            self._clawchat_config = self._connection.config
             self._widget_target_cache.clear()
             self._auth_failed = False
             # Re-pull group settings on every (re)connect — best-effort. Gate group
@@ -6187,6 +6188,11 @@ class ClawChatAdapter(BasePlatformAdapter):
         return max(1, point - config.sediment_margin_tokens)
 
     async def on_processing_start(self, event: Any) -> None:
+        reports = getattr(self, "_task_reports", None)
+        if reports is not None and reports.account == self._account_id():
+            nonce = str(getattr(getattr(event, "source", None), "message_id", "") or "")
+            if nonce:
+                reports.bind(nonce)
         from clawchat_gateway.history_maintenance import bind_activity, restore_activity
         self._bind_maintenance_turn(event)
         nonce = str(getattr(getattr(event, "source", None), "message_id", "") or "")
@@ -6348,6 +6354,7 @@ class ClawChatAdapter(BasePlatformAdapter):
         if reports is not None and reports.account == self._account_id():
             try:
                 reports.finish(nonce, getattr(outcome, "name", str(outcome)).upper())
+                reports.unbind(nonce)
             except Exception:
                 logger.warning("task report remains unconfirmed after processing")
         activities = getattr(self, "_history_activity_markers", {})
@@ -8363,7 +8370,8 @@ class ClawChatAdapter(BasePlatformAdapter):
                 error="clawchat outbound message claim failed",
                 message_id=message_id,
             )
-        sent = await self._send_final_reply_frame(frame, chat_id, visible_content)
+        sent = await self._send_final_reply_frame(frame, chat_id, visible_content,
+            task_result=not is_send_message_tool_call and not is_immediate_media_send and not is_stream_intermediate)
         if not sent:
             error = "clawchat complete reply dropped"
             self._update_message_record(
@@ -8670,7 +8678,7 @@ class ClawChatAdapter(BasePlatformAdapter):
             return SendResult(success=False, error="reply run discarded", message_id=run.message_id)
         if run.rejected_code is not None:
             return await self._finish_rejected_run(run, frame, final_content)
-        sent = await self._send_final_reply_frame(frame, run.chat_id, final_content)
+        sent = await self._send_final_reply_frame(frame, run.chat_id, final_content, task_result=True)
         if not sent:
             error = "clawchat complete reply dropped"
             self._update_message_record(
@@ -10316,11 +10324,11 @@ class ClawChatAdapter(BasePlatformAdapter):
         while len(cache) > _REJECTED_REPLY_CACHE_MAX:
             cache.popitem(last=False)
 
-    async def _send_final_reply_frame(self, frame: dict, chat_id: str, content: str) -> bool:
+    async def _send_final_reply_frame(self, frame: dict, chat_id: str, content: str, *, task_result: bool = False) -> bool:
         try:
             sent = await self._connection.send_frame(frame, wait_for_ack=True)
             reports = getattr(self, "_task_reports", None)
-            if sent and reports is not None and reports.account == self._account_id() and content.strip():
+            if sent and task_result and reports is not None and reports.account == self._account_id() and content.strip():
                 from clawchat_gateway.turn_attachments import current_nonce
                 from clawchat_gateway.turn_grants import bound_snapshot
                 nonce = current_nonce()

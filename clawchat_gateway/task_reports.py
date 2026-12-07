@@ -15,7 +15,7 @@ import weakref
 from clawchat_gateway import turn_grants
 
 logger = logging.getLogger(__name__)
-_reporters = weakref.WeakValueDictionary()
+_executions = weakref.WeakValueDictionary()
 _registry_lock = threading.RLock()
 _hooks_available = False
 
@@ -27,7 +27,7 @@ def _bound_reporter(session_id, turn_id):
     if not snapshot or not turn_id:
         return None, None
     with _registry_lock:
-        reporter = _reporters.get(snapshot.account_id)
+        reporter = _executions.get((snapshot.account_id, snapshot.nonce))
     if (not reporter or not snapshot.owner_verified or not snapshot.owner_side
             or snapshot.speakers != (reporter.owner,) or snapshot.plugin_notification
             or snapshot.input_trigger == "host_internal"):
@@ -102,8 +102,21 @@ class TaskReports:
                 delivered INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'observing',
                 payload TEXT, PRIMARY KEY(scope,nonce,turn_id), UNIQUE(scope,task_id))""")
         self.path.chmod(0o600)
+
+    def bind(self, nonce):
         with _registry_lock:
-            _reporters[account] = self
+            key = (self.account, nonce)
+            current = _executions.get(key)
+            if current is not None and current is not self:
+                return False
+            _executions[key] = self
+            return True
+
+    def unbind(self, nonce):
+        with _registry_lock:
+            key = (self.account, nonce)
+            if _executions.get(key) is self:
+                del _executions[key]
 
     @classmethod
     def configured(cls, account, store):
@@ -149,7 +162,7 @@ class TaskReports:
 
     def delivered(self, nonce):
         with self._db() as db:
-            db.execute("UPDATE runtime_task_reports SET delivered=1 WHERE scope=? AND nonce=? AND state='observing'",
+            db.execute("UPDATE runtime_task_reports SET delivered=1 WHERE scope=? AND nonce=? AND state='observing' AND runtime='succeeded'",
                        (self.scope, nonce))
 
     def finish(self, nonce, outcome):
