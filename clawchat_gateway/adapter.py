@@ -3737,7 +3737,10 @@ class ClawChatAdapter(BasePlatformAdapter):
             sender, payload = frame.get("sender"), frame.get("payload")
             if (reports is not None and reports.account == self._account_id() and isinstance(sender, dict)
                     and sender.get("id") == "system" and isinstance(payload, dict)):
-                reports.receipt(payload.get("task_id"), payload.get("state"))
+                try:
+                    reports.receipt(payload.get("task_id"), payload.get("state"))
+                except Exception:
+                    logger.warning("task receipt could not be persisted; report remains pending")
             return
         # ANY inbound frame naming this chat is authoritative proof the server
         # can still route into it — stronger evidence than the error frame that

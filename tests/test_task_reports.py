@@ -151,6 +151,22 @@ async def test_real_adapter_final_send_processing_and_control_receipt(task, monk
     assert r.pending() == []
 
 
+async def test_receipt_storage_failure_keeps_report_and_chat_active(task, monkeypatch, caplog):
+    from clawchat_gateway.adapter import ClawChatAdapter
+    r,s=task
+    plan();terminal();r.delivered(s.nonce);r.finish(s.nonce,"SUCCESS")
+    payload,=r.pending()
+    a=ClawChatAdapter({})
+    a._clawchat_config=replace(a._clawchat_config,user_id=r.account)
+    a._task_reports=r
+    def unavailable(*args):
+        raise OSError("placeholder-private-database-detail")
+    monkeypatch.setattr(r,"receipt",unavailable)
+    await a._on_message({"event":"agent.task.receipt","sender":{"id":"system"},"payload":{"task_id":payload["task_id"],"state":"stored"}})
+    assert r.pending()==[payload]
+    assert "placeholder-private-database-detail" not in caplog.text
+
+
 def test_old_execution_cannot_write_into_replacement_reporter(task):
     r, s = task
     replacement = reports.TaskReports(r.path, r.account, "other-instance", r.owner)
