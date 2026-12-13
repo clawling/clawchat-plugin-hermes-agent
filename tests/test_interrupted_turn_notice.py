@@ -374,3 +374,11 @@ async def test_outbound_at_floored_handoff_millisecond_suppresses_notice(rig, no
     else:
         rig.a._connection.send_frame.assert_not_awaited()
         assert 'notified' not in rows(rig, key)[0]['payload']
+
+
+async def test_reply_to_mode_off_sends_notice_without_quote(rig, notices):
+    rig.a._clawchat_config = replace(rig.a._clawchat_config, reply_to_mode='off')
+    handed(rig)
+    await notices.check()
+    frame = rig.a._connection.send_frame.call_args.args[0]
+    assert frame['payload']['message']['context']['reply'] is None

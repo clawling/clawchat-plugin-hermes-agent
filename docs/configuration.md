@@ -207,6 +207,24 @@ See [display effects](output-visibility.md#individual-display-effects) for each 
 
 `tool_progress_command` has no confirmed official env variable. Later activation overwrites manual changes to the four global display keys.
 
+## Reply quotes
+
+Controls whether outbound gateway replies (`message.reply`, including finalized streamed replies, stream-interrupted notices and restart interrupted-turn notices) populate `payload.message.context.reply`.
+
+| Env var | Config key | Default | Values |
+| --- | --- | --- | --- |
+| `CLAWCHAT_REPLY_TO_MODE` | `platforms.clawchat.reply_to_mode` / `platforms.clawchat.extra.reply_to_mode` | `"first"` | `first`, `all`, `off` |
+
+| Value | Direct chats | Groups |
+| --- | --- | --- |
+| `first` (default) | Smart: omits `context.reply` when `reply_to` is still the chat's latest inbound message; keeps the quote (with `reply_preview`) if another inbound message arrived before the reply is emitted or if the latest inbound message is unknown. | Quotes the triggering message. |
+| `all` | Always quotes the triggering message. | Always quotes the triggering message. |
+| `off` | Never attaches `context.reply` on gateway replies. | Never attaches `context.reply` on gateway replies. |
+
+Precedence is `CLAWCHAT_REPLY_TO_MODE` → top-level `platforms.clawchat.reply_to_mode` (when set to `off` or `all`) → `platforms.clawchat.extra.reply_to_mode` → `"first"`. Invalid values log a warning and fall back to `"first"`. **Quote `"off"`** in YAML (`reply_to_mode: "off"`) so YAML 1.1 does not coerce bare `off` to boolean `false` (though `false` is also normalized to `"off"`). Restart the gateway after changing this setting.
+
+Explicit tool quotes (such as `clawchat_mention_message`'s `replyToMessageId`) are unaffected and always pass through.
+
 ## Group behavior
 
 | Env var | `extra.*` key | Default | Values |
