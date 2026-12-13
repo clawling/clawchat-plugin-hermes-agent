@@ -92,10 +92,14 @@ class InterruptedTurnNotices:
             chat_id = frame_in["chat_id"]
             text = NOTICE_TEXT[resolve_owner_language(adapter._owner_locale())]
             mid = new_message_id()
+            # Same reply_to_mode quote policy as live replies.
+            anchor_for = getattr(adapter, "_outbound_reply_anchor", None)
+            anchor = (anchor_for(chat_id, frame_in["chat_type"], row["message_id"])
+                      if callable(anchor_for) else row["message_id"])
             frame = build_message_reply_event(
                 chat_id=chat_id, chat_type=frame_in["chat_type"], message_id=mid,
                 fragments=[{"kind": "text", "text": text}],
-                reply_to_message_id=row["message_id"], include_message_id=True)
+                reply_to_message_id=anchor, include_message_id=True)
             # Local ledger metadata is never sent on the wire. Both history
             # tools and context/summary reads exclude this administrative notice.
             raw = dict(frame, clawchat_interrupted_turn_notice=True)

@@ -1278,6 +1278,11 @@ class ClawChatAdapter(BasePlatformAdapter):
         # what the user just sent" without a round-trip. Unbounded per-chat
         # (one entry per active chat, replaced on every inbound).
         self._last_inbound_message_id_by_chat: dict[str, str] = {}
+        # Latest inbound user message_id seen per chat, kept separate from
+        # _last_inbound_message_id_by_chat (which synthetic turns and recalls
+        # pop). Used to check whether an outbound reply's reply_to is still the
+        # chat's latest inbound message.
+        self._latest_user_message_id_by_chat: dict[str, str] = {}
         # Turns the host is processing, per chat: (the host event, the ClawChat
         # message that triggered it, start time). Set by on_processing_start,
         # removed by on_processing_complete, dropped after
@@ -1696,7 +1701,8 @@ class ClawChatAdapter(BasePlatformAdapter):
 
         Note this only bounds the state covered here (typing, inbound window,
         active runs, etc. — see the pops below). `_typing_state`,
-        `_known_chat_types`, `_last_inbound_message_id_by_chat`, and
+        `_known_chat_types`, `_last_inbound_message_id_by_chat`,
+        `_latest_user_message_id_by_chat`, and
         `_conversation_metadata_versions` remain unbounded for any conversation
         that is never dissolved; this method does not by itself cap a
         long-lived agent's total memory use.
@@ -1708,6 +1714,7 @@ class ClawChatAdapter(BasePlatformAdapter):
         self._drop_owner_approval_routes_for_chat(chat_id)
         self._inbound_window.pop(chat_id, None)
         self._last_inbound_message_id_by_chat.pop(chat_id, None)
+        self._latest_user_message_id_by_chat.pop(chat_id, None)
         self._conversation_metadata_versions.pop(chat_id, None)
         # Run bookkeeping: _ActiveRun is a plain dataclass with no task handle,
         # so there is nothing to cancel — only records to drop.
@@ -3871,6 +3878,7 @@ class ClawChatAdapter(BasePlatformAdapter):
             )
             if protocol_message_id:
                 self._last_inbound_message_id_by_chat[inbound.chat_id] = protocol_message_id
+                self._latest_user_message_id_by_chat[inbound.chat_id] = protocol_message_id
         with self._history_input_scope(inbound) as admitted:
             if not admitted:
                 logger.info(
@@ -8291,13 +8299,14 @@ class ClawChatAdapter(BasePlatformAdapter):
         fragments, context_mentions = self._link_text_mentions(
             chat_id, chat_type, fragments, message_mode
         )
+        anchor = self._outbound_reply_anchor(chat_id, chat_type, reply_to)
         frame = build_message_reply_event(
             chat_id=chat_id,
             chat_type=chat_type,
             message_id=message_id,
             fragments=fragments,
-            reply_to_message_id=reply_to,
-            reply_preview=self._reply_preview_for(reply_to),
+            reply_to_message_id=anchor,
+            reply_preview=self._reply_preview_for(anchor),
             include_message_id=True,
             message_mode=message_mode,
             context_mentions=context_mentions,
@@ -8583,13 +8592,16 @@ class ClawChatAdapter(BasePlatformAdapter):
             await self._retire_run(run)
             logger.info("clawchat filtered attachment response suppressed chat_id=%s", run.chat_id)
             return SendResult(success=True, message_id=run.message_id)
+        anchor = self._outbound_reply_anchor(
+            run.chat_id, run.chat_type, run.reply_to_message_id
+        )
         frame = build_message_reply_event(
             chat_id=run.chat_id,
             chat_type=run.chat_type,
             message_id=run.message_id,
             fragments=final_fragments,
-            reply_to_message_id=run.reply_to_message_id,
-            reply_preview=self._reply_preview_for(run.reply_to_message_id),
+            reply_to_message_id=anchor,
+            reply_preview=self._reply_preview_for(anchor),
             include_message_id=True,
             context_mentions=context_mentions,
         )
@@ -9043,6 +9055,37 @@ class ClawChatAdapter(BasePlatformAdapter):
             old_message_id = self._reply_preview_order.popleft()
             self._reply_preview_by_message_id.pop(old_message_id, None)
 
+    @property
+    def _reply_to_mode(self) -> str:
+        config = getattr(self, "_clawchat_config", None)
+        return getattr(config, "reply_to_mode", None) or "first"
+
+    def _outbound_reply_anchor(
+        self,
+        chat_id: str,
+        chat_type: str | None,
+        reply_to: str | None,
+    ) -> str | None:
+        if not reply_to:
+            return None
+        mode = self._reply_to_mode
+        if mode == "off":
+            return None
+        if mode == "all":
+            return reply_to
+        if chat_type != "direct":
+            return reply_to
+        latest_by_chat = getattr(self, "_latest_user_message_id_by_chat", None)
+        latest = latest_by_chat.get(chat_id) if isinstance(latest_by_chat, dict) else None
+        if latest and latest == reply_to:
+            logger.debug(
+                "clawchat direct reply quote omitted chat_id=%s reply_to=%s reason=latest_inbound",
+                chat_id,
+                reply_to,
+            )
+            return None
+        return reply_to
+
     def _reply_preview_for(
         self, reply_to_message_id: str | None
     ) -> dict[str, Any] | None:
@@ -9105,13 +9148,16 @@ class ClawChatAdapter(BasePlatformAdapter):
         """Tell the owner a streamed reply broke off (its preview was withdrawn)."""
         language = resolve_owner_language(self._owner_locale())
         text = STREAM_INTERRUPTED_NOTICE.get(language, STREAM_INTERRUPTED_NOTICE["en"])
+        anchor = self._outbound_reply_anchor(
+            run.chat_id, run.chat_type, run.reply_to_message_id
+        )
         frame = build_message_reply_event(
             chat_id=run.chat_id,
             chat_type=run.chat_type,
             message_id=new_message_id(),
             fragments=[{"kind": "text", "text": text}],
-            reply_to_message_id=run.reply_to_message_id,
-            reply_preview=self._reply_preview_for(run.reply_to_message_id),
+            reply_to_message_id=anchor,
+            reply_preview=self._reply_preview_for(anchor),
             include_message_id=True,
         )
         if not await self._connection.send_frame(frame, wait_for_ack=True):

@@ -682,6 +682,48 @@ def _read_groups(value: Any) -> dict[str, dict[str, Any]]:
     return groups
 
 
+_REPLY_TO_MODES = frozenset({"off", "first", "all"})
+
+
+def _normalize_reply_to_mode(value: Any, *, source: str) -> str:
+    if value is None:
+        return "first"
+    if value is False:
+        return "off"
+    if isinstance(value, str):
+        normalized = value.strip().lower()
+        if normalized in _REPLY_TO_MODES:
+            return normalized
+    logger.warning(
+        "clawchat %s reply_to_mode %r is invalid (expected off, first, or all); using first",
+        source,
+        value,
+    )
+    return "first"
+
+
+def _is_valid_reply_to_mode(value: Any) -> bool:
+    if value is False:
+        return True
+    return isinstance(value, str) and value.strip().lower() in _REPLY_TO_MODES
+
+
+def _reply_to_mode(platform_config: Any, extra: dict[str, Any]) -> str:
+    env = _get_env("CLAWCHAT_REPLY_TO_MODE")
+    if env:
+        return _normalize_reply_to_mode(env, source="env")
+    top_raw = getattr(platform_config, "reply_to_mode", None)
+    if top_raw is not None:
+        top_mode = _normalize_reply_to_mode(top_raw, source="config")
+        # An invalid top-level value already warned "using first"; honor that.
+        # A valid "first" is the host default, so extra may still override it.
+        if top_mode in {"off", "all"} or not _is_valid_reply_to_mode(top_raw):
+            return top_mode
+    if isinstance(extra, dict) and "reply_to_mode" in extra:
+        return _normalize_reply_to_mode(extra.get("reply_to_mode"), source="config")
+    return "first"
+
+
 def _reply_to_agents(extra: dict[str, Any]) -> bool:
     value = extra.get("reply_to_agents", False)
     if not isinstance(value, bool):
@@ -729,6 +771,7 @@ class ClawChatConfig:
     memory_root: str = ""
     group_mode: str = "all"
     reply_to_agents: bool = False
+    reply_to_mode: str = "first"
     group_command_mode: str = "owner"
     group_sessions_per_user: bool = False
     groups: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -852,6 +895,7 @@ class ClawChatConfig:
                 or _get_config_value(extra, "group_mode", "all")
             ),
             reply_to_agents=_reply_to_agents(extra),
+            reply_to_mode=_reply_to_mode(platform_config, extra),
             group_command_mode=_read_group_command_mode(
                 _get_env("CLAWCHAT_GROUP_COMMAND_MODE")
                 or _get_config_value(extra, "group_command_mode", "owner")
