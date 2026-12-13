@@ -594,6 +594,11 @@ populated with a `ReplyContext`:
 extra round-trip. The sender is responsible for trimming `fragments` to a
 reasonable preview size.
 
+**Hermes:** Whether an outbound gateway reply populates `context.reply` is
+controlled by `reply_to_mode` (see [reply quotes](configuration.md#reply-quotes));
+explicit tool quotes (`clawchat_mention_message` `replyToMessageId`) are sent
+as requested.
+
 ### 7.5 `payload.message_mode`
 
 A string at `payload.message_mode`. The hub treats this as opaque content
