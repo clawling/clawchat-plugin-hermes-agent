@@ -12,7 +12,7 @@ def test_older_managed_liveware_skill_is_reseeded_on_load():
     skill_id = 'clawchat-liveware'
     bundled = skill_update.bundled_skills_dir() / skill_id / 'SKILL.md'
     version = skill_update.skill_version(bundled)
-    assert version == '1.3.2'
+    assert version == '1.3.3'
     assert skill_update.is_version_older('1.3.1', version)
     managed = skill_update.managed_skill_path(skill_id)
     assert managed.is_relative_to(Path(os.environ['HERMES_HOME']))
@@ -40,7 +40,7 @@ def test_bundled_liveware_manifest_matches_raw_skill_bytes():
     manifest = json.loads((skills / 'manifest.json').read_bytes())
     entry = manifest['skills']['hermes']['clawchat-liveware']
     assert 'clawchat_list_apps()' in raw.decode('utf-8')
-    assert entry['version'] == skill_update.skill_version(bundled) == '1.3.2'
+    assert entry['version'] == skill_update.skill_version(bundled) == '1.3.3'
     assert entry['sha256'] == hashlib.sha256(raw).hexdigest()
     assert entry['bytes'] == len(raw)
 
