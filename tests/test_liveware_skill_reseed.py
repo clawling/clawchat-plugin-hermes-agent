@@ -93,3 +93,24 @@ def test_bundled_snapshot_versions_match_their_manifest():
         raw = (skills / skill_id / 'SKILL.md').read_bytes()
         assert skill_update.skill_version(skills / skill_id / 'SKILL.md') == entry['version'], skill_id
         assert hashlib.sha256(raw).hexdigest() == entry['sha256'], skill_id
+
+
+def test_bundled_liveware_skill_keeps_safe_upload_guidance():
+    bundled = skill_update.bundled_skills_dir() / 'clawchat-liveware' / 'SKILL.md'
+    text = ' '.join(bundled.read_text(encoding='utf-8').split())
+    section = text.split('## Safe file uploads')[1].split('## Notes')[0]
+    for needle in (
+        'ClawChat provides no upload API or bridge',
+        'not `bind-static`',
+        '≤ 20 MB and ≤ 120 s',
+        'resume from the first missing chunk',
+        'returns 401 mid-upload',
+        'Enforce your own size limit on the server before reading the whole body',
+        'magic bytes',
+        'generate your own storage name',
+        '`Content-Disposition: attachment`',
+        '`X-Content-Type-Options: nosniff`',
+        'whole tree',
+        '`capture`',
+    ):
+        assert needle in section
