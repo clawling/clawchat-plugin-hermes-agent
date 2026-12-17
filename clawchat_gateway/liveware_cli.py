@@ -304,8 +304,8 @@ def _retryable(exc: BaseException) -> bool:
     return isinstance(exc, (OSError, TimeoutError))
 
 
-def _fetch_once(url: str, limit: int, monotonic: Callable[[], float]) -> bytes:
-    deadline = monotonic() + _META_TIMEOUT
+def _read_metadata(url: str, limit: int, deadline: float,
+                   monotonic: Callable[[], float]) -> bytes:
     with _open(url, _META_TIMEOUT) as resp:
         status = getattr(resp, "status", 200)
         if status != 200:
@@ -321,6 +321,30 @@ def _fetch_once(url: str, limit: int, monotonic: Callable[[], float]) -> bytes:
             body += chunk
             if len(body) > limit:
                 raise ValueError("liveware metadata exceeds size cap")
+
+
+def _fetch_once(url: str, limit: int, monotonic: Callable[[], float]) -> bytes:
+    """One metadata attempt, bounded by a total deadline.
+
+    A response trickling bytes within the socket timeout could hold a read
+    (and the install locks) far beyond the deadline, so the request runs on
+    a worker and is abandoned at the deadline; its late result is ignored.
+    """
+    deadline = monotonic() + _META_TIMEOUT
+    result: Future[bytes] = Future()
+
+    def work() -> None:
+        try:
+            result.set_result(_read_metadata(url, limit, deadline, monotonic))
+        except BaseException as exc:  # noqa: BLE001 - surfaced through the future
+            result.set_exception(exc)
+    threading.Thread(target=work, daemon=True, name="clawchat-liveware-metadata").start()
+    try:
+        return result.result(timeout=max(0.0, deadline - monotonic()))
+    except FutureTimeout:
+        if result.done():
+            raise
+        raise TimeoutError("liveware metadata deadline exceeded") from None
 
 
 def _fetch_small(url: str, limit: int, *, sleep: Callable[[float], None] = time.sleep,
@@ -448,7 +472,9 @@ def _download(url: str, dest: Path, expected: str, *,
             if isinstance(exc, FutureTimeout) and (not result.done() or result.exception() is not exc):
                 cancelled.set()
                 raise TimeoutError("liveware download deadline exceeded") from None
-            if attempt or monotonic() + _DOWNLOAD_RETRY_DELAY >= deadline:
+            # A refused redirect is a policy failure, never a transient one.
+            if (attempt or isinstance(exc, LivewareRedirectRefused)
+                    or monotonic() + _DOWNLOAD_RETRY_DELAY >= deadline):
                 raise
             sleep(_DOWNLOAD_RETRY_DELAY)
         finally:

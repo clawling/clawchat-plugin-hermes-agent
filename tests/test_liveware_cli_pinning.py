@@ -450,6 +450,40 @@ def test_binary_retry_once_then_install(root, cdn, caplog, failure):
         assert 'expected=' in caplog.text and 'actual=' in caplog.text
 
 
+def test_binary_redirect_refusal_is_not_retried(root, cdn):
+    steps = [cli.LivewareRedirectRefused('refused'), Response(BODY)]
+    cdn.files['releases/v/x'] = lambda: steps.pop(0)
+    sleeps = []
+    with pytest.raises(cli.LivewareRedirectRefused):
+        cli._download(cli.LIVEWARE_BASE_URL + 'releases/v/x', root / 'liveware', sha(BODY),
+                      sleep=sleeps.append)
+    assert len(cdn.calls) == 1 and not sleeps
+    assert not list(root.iterdir())
+
+
+def test_metadata_deadline_bounds_a_trickling_response(root, cdn, monkeypatch, caplog):
+    import time
+    release = threading.Event()
+
+    class Trickle(Response):
+        def read(self, size=-1):
+            release.wait(5)  # a read that never returns within the deadline
+            return super().read(size)
+    cdn.files['version.txt'] = lambda: Trickle(b'v0.0.57\n')
+    monkeypatch.setattr(cli, '_META_TIMEOUT', 0.1)
+    monkeypatch.setattr(cli, '_DOWNLOAD_RETRY_DELAY', 0.0)
+    started = time.monotonic()
+    try:
+        cli.ensure_liveware_cli()
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+    assert elapsed < 2
+    assert cdn.paths() == ['version.txt', 'version.txt']  # timeout is retried once
+    assert 'metadata deadline exceeded' in caplog.text
+    assert not (root / 'current.json').exists()
+
+
 def test_bad_download_never_overwrites(root, cdn):
     dest = root / 'liveware'
     dest.write_bytes(b'previous-placeholder')
