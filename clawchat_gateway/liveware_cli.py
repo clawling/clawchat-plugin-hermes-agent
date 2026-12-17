@@ -1,8 +1,12 @@
-"""Resolve and auto-download the liveware CLI for the ClawChat Hermes plugin.
+"""Resolve and keep up to date the liveware CLI for the ClawChat Hermes plugin.
 
-On startup the plugin ensures a ``liveware`` binary is available; when it is
-not on PATH and not already downloaded, it fetches the OS/arch-matched
-``liveware`` binary into ``<HERMES_HOME>/clawchat/liveware``.
+The plugin follows the CLI publisher's latest release instead of shipping a
+pinned version. At startup, and every 24 hours after that, a background check
+reads ``version.txt`` from the release CDN, takes this platform's digest from
+the same release's ``SHA256SUMS``, downloads and verifies the binary into
+``<HERMES_HOME>/clawchat/liveware/<version>/`` and then switches
+``current.json`` to it. Contract and trust model: ``docs/liveware-sample.md``
+("CLI verification").
 """
 
 from __future__ import annotations
@@ -10,16 +14,21 @@ from __future__ import annotations
 import asyncio
 import errno
 import hashlib
+import json
 import logging
 import os
 import platform
+import re
 import shutil
 import tempfile
 import threading
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from concurrent.futures import Future, TimeoutError as FutureTimeout
+from datetime import datetime, timezone
 from pathlib import Path
 
 from clawchat_gateway import atomic_file
@@ -28,22 +37,25 @@ from clawchat_gateway.api_client import redact_display_text
 logger = logging.getLogger(__name__)
 
 LIVEWARE_BASE_URL = "https://media.clawling.chat/liveware/"
-LIVEWARE_CLI_VERSION = "0.0.55-20261107"
-# These shipped digests are the trust anchor, never fetched from the download
-# server. Updating the CLI requires both constants to change in a plugin release.
-LIVEWARE_CLI_SHA256: dict[str, str] = {
-    "liveware-darwin-amd64": "52945fa06136b5f5bc5fd89eebf9734d1270078f5e46070a888219246d73eaa5",
-    "liveware-darwin-arm64": "94ae6fcc74283f63acff589d78faea00d0e7d9ea0239146159660c9eff222abd",
-    "liveware-linux-amd64": "5d42ce553da1ae305394cc72b5a5a38aefd8dca902c2ff3b8477a3bf3517b2c2",
-    "liveware-linux-arm64": "a18208e0bc46b35560c9445512001f2bdb0134936f2ead7f92a32193eacfacf4",
-    "liveware-windows-amd64.exe": "c8f5a4889789adab9733bbff36c521d386c3da2a947458a0665f1f50b3f7eb2a",
-    "liveware-windows-arm64.exe": "568dd2ee42d5b67a765147a7b2a47bc278cd8dfb40054b3fc6e1fd3eeebf50da",
-}
+_LIVEWARE_HOST = "media.clawling.chat"
+# Operator override: pin one release (``v<major>.<minor>.<patch>``). Unset by
+# default; a pinned version may be older than the cached one.
+LIVEWARE_CLI_VERSION_ENV = "CLAWCHAT_LIVEWARE_CLI_VERSION"
+CURRENT_FILE = "current.json"
+_VERSION_RE = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", re.ASCII)
+_SUMS_LINE_RE = re.compile(r"([0-9a-fA-F]{64}) [ *](.+)", re.ASCII)
+_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_META_TIMEOUT = 10.0
+_VERSION_MAX_BYTES = 1024
+_SUMS_MAX_BYTES = 64 * 1024
+_MAX_REDIRECTS = 3
+_RECHECK_INTERVAL = 24 * 60 * 60.0
 _DOWNLOAD_TIMEOUT = 60
 _DOWNLOAD_DEADLINE = 240.0
 _DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024
 _DOWNLOAD_RETRY_DELAY = 2.0
-_INSTALL_LOCK_TIMEOUT = _DOWNLOAD_DEADLINE + 30.0
+# Two metadata fetches (each up to two attempts) plus the binary download.
+_INSTALL_LOCK_TIMEOUT = _DOWNLOAD_DEADLINE + 4 * _META_TIMEOUT + 30.0
 _verified: tuple[object, ...] | None = None
 _install_lock = threading.Lock()
 # A non-default User-Agent is required: the CDN (Cloudflare) returns 403 for the
@@ -52,22 +64,25 @@ _USER_AGENT = "clawchat-liveware-installer"
 
 _started_lock = threading.Lock()
 _started = False
+# Set only by tests: ends the 24-hour recheck loop.
+_stop_event = threading.Event()
 
 
 def _hermes_home() -> Path:
     """Process-wide ON PURPOSE — do NOT route this through the scoped resolver.
 
-    This is a host-level binary CACHE. The download runs once per process
-    (``ensure_liveware_cli_background``), so under a multiplexing gateway a
-    per-profile path would send every named profile looking for a binary only
-    the default profile's home ever received. Sharing one copy is the intent;
+    This is a host-level binary CACHE. One background thread per process
+    (``ensure_liveware_cli_background``) checks it at startup and every 24
+    hours, so under a multiplexing gateway a per-profile path would send every
+    named profile looking for a binary only the default profile's home ever
+    received. Sharing one copy is the intent;
     nothing per-profile or mutable lives here.
     """
     return Path(os.environ.get("HERMES_HOME") or Path.home() / ".hermes")
 
 
 def liveware_dir() -> Path:
-    """Directory holding the downloaded binary: <HERMES_HOME>/clawchat/liveware."""
+    """Cache root: <HERMES_HOME>/clawchat/liveware (``<version>/`` + current.json)."""
     return _hermes_home() / "clawchat" / "liveware"
 
 
@@ -127,13 +142,72 @@ def platform_assets(
     return f"liveware-{os_name}-{arch}"
 
 
+def parse_version(text: str) -> str | None:
+    """``v<major>.<minor>.<patch>`` with trailing whitespace dropped, else None."""
+    value = text.rstrip()
+    return value if _VERSION_RE.fullmatch(value) else None
+
+
+def _version_key(version: str) -> tuple[int, int, int]:
+    match = _VERSION_RE.fullmatch(version)
+    if match is None:
+        raise ValueError("not a liveware version")
+    return int(match[1]), int(match[2]), int(match[3])
+
+
+def parse_sha256sums(text: str, asset: str) -> str | None:
+    """This asset's lowercase digest from ``SHA256SUMS``.
+
+    Lines are ``<64 hex> <space|*><name>``; other lines are ignored. A missing
+    entry, or two entries for the asset with different digests, means the
+    release is unavailable for this platform.
+    """
+    found: str | None = None
+    for line in text.splitlines():
+        match = _SUMS_LINE_RE.fullmatch(line.rstrip())
+        if match is None or match[2] != asset:
+            continue
+        digest = match[1].lower()
+        if found is not None and found != digest:
+            return None
+        found = digest
+    return found
+
+
+def _version_binary(root: Path, version: str) -> Path:
+    return root / version / liveware_binary_name()
+
+
+def read_current(root: Path | None = None) -> dict[str, str] | None:
+    """The validated ``current.json``; unreadable or malformed means not installed."""
+    path = (root or liveware_dir()) / CURRENT_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    version, digest, checked = data.get("version"), data.get("sha256"), data.get("checkedAt")
+    if (not isinstance(version, str) or _VERSION_RE.fullmatch(version) is None
+            or not isinstance(digest, str) or _SHA256_RE.fullmatch(digest) is None
+            or not isinstance(checked, str)):
+        return None
+    return {"version": version, "sha256": digest, "checkedAt": checked}
+
+
+def _write_current(root: Path, version: str, digest: str) -> None:
+    checked = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    record = {"version": version, "sha256": digest,
+              "checkedAt": checked.replace("+00:00", "Z")}
+    atomic_file.atomic_write_text(root / CURRENT_FILE, json.dumps(record) + "\n", mode=0o600)
+
+
 def _file_identity(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
-def _verified_local(dest: Path, asset: str | None, *, cached: bool = True) -> bool:
+def _verified_local(dest: Path, digest: str | None, *, cached: bool = True) -> bool:
     global _verified
-    digest = LIVEWARE_CLI_SHA256.get(asset or "")
     if not digest:
         return False
     try:
@@ -157,11 +231,133 @@ def _verified_local(dest: Path, asset: str | None, *, cached: bool = True) -> bo
 
 
 def resolve_liveware_path() -> str | None:
-    """Resolve PATH first; accept the downloaded copy only after verification."""
+    """PATH first; else the ``current.json`` binary, only after verification.
+
+    Each call resolves afresh, so a switch made by the background check only
+    affects CLI commands started after it; running commands keep their binary.
+    """
     if shutil.which("liveware") is not None:
         return "liveware"
-    local = liveware_dir() / liveware_binary_name()
-    return str(local) if _verified_local(local, platform_assets()) else None
+    root = liveware_dir()
+    current = read_current(root)
+    if current is None:
+        return None
+    local = _version_binary(root, current["version"])
+    return str(local) if _verified_local(local, current["sha256"]) else None
+
+
+def _allowed_url(url: str) -> bool:
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (parts.scheme == "https" and parts.hostname == _LIVEWARE_HOST
+            and port in (None, 443) and parts.username is None and parts.password is None)
+
+
+class LivewareRedirectRefused(RuntimeError):
+    """A redirect left HTTPS on the fixed liveware host."""
+
+
+class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
+    max_redirections = _MAX_REDIRECTS
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # Count every hop: the stdlib limits only distinct URLs (and repeats).
+        hops = getattr(req, "_clawchat_redirect_hops", 0) + 1
+        if not _allowed_url(newurl) or hops > _MAX_REDIRECTS:
+            try:
+                fp.close()
+            except OSError:
+                pass
+            raise LivewareRedirectRefused(
+                "liveware redirect to another origin refused" if hops <= _MAX_REDIRECTS
+                else "liveware redirect limit exceeded")
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            new._clawchat_redirect_hops = hops
+        return new
+
+
+_opener = urllib.request.build_opener(_SameHostRedirect())
+
+
+def _open(url: str, timeout: float):
+    """Open a liveware CDN URL: HTTPS, fixed host, same-origin redirects only."""
+    if not _allowed_url(url):
+        raise LivewareRedirectRefused("liveware URL outside the fixed CDN origin")
+    request = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
+    response = _opener.open(request, timeout=timeout)
+    final = getattr(response, "geturl", lambda: url)()
+    if not _allowed_url(final):
+        response.close()
+        raise LivewareRedirectRefused("liveware redirect to another origin refused")
+    return response
+
+
+def _retryable(exc: BaseException) -> bool:
+    if isinstance(exc, urllib.error.HTTPError):
+        return exc.code == 429 or exc.code >= 500
+    if isinstance(exc, (LivewareRedirectRefused, ValueError)):
+        return False
+    return isinstance(exc, (OSError, TimeoutError))
+
+
+def _read_metadata(url: str, limit: int, deadline: float,
+                   monotonic: Callable[[], float]) -> bytes:
+    with _open(url, _META_TIMEOUT) as resp:
+        status = getattr(resp, "status", 200)
+        if status != 200:
+            raise urllib.error.HTTPError(url, status, "liveware metadata non-200 response",
+                                         None, None)
+        body = b""
+        while True:
+            if monotonic() >= deadline:
+                raise TimeoutError("liveware metadata deadline exceeded")
+            chunk = resp.read(limit + 1 - len(body))
+            if not chunk:
+                return body
+            body += chunk
+            if len(body) > limit:
+                raise ValueError("liveware metadata exceeds size cap")
+
+
+def _fetch_once(url: str, limit: int, monotonic: Callable[[], float]) -> bytes:
+    """One metadata attempt, bounded by a total deadline.
+
+    A response trickling bytes within the socket timeout could hold a read
+    (and the install locks) far beyond the deadline, so the request runs on
+    a worker and is abandoned at the deadline; its late result is ignored.
+    """
+    deadline = monotonic() + _META_TIMEOUT
+    result: Future[bytes] = Future()
+
+    def work() -> None:
+        try:
+            result.set_result(_read_metadata(url, limit, deadline, monotonic))
+        except BaseException as exc:  # noqa: BLE001 - surfaced through the future
+            result.set_exception(exc)
+    threading.Thread(target=work, daemon=True, name="clawchat-liveware-metadata").start()
+    try:
+        return result.result(timeout=max(0.0, deadline - monotonic()))
+    except FutureTimeout:
+        if result.done():
+            raise
+        raise TimeoutError("liveware metadata deadline exceeded") from None
+
+
+def _fetch_small(url: str, limit: int, *, sleep: Callable[[float], None] = time.sleep,
+                 monotonic: Callable[[], float] = time.monotonic) -> bytes:
+    """GET a small metadata file: 10s per attempt, one retry on transient errors."""
+    for attempt in range(2):
+        try:
+            return _fetch_once(url, limit, monotonic)
+        except Exception as exc:
+            if attempt or not _retryable(exc):
+                raise
+            sleep(_DOWNLOAD_RETRY_DELAY)
+    raise AssertionError("unreachable")
 
 
 def _lock_install_file(fd: int, *, release: bool = False) -> None:
@@ -205,8 +401,7 @@ def _stream_download(fd: int, url: str, expected: str, deadline: float,
         digest = hashlib.sha256()
         size = 0
         with os.fdopen(fd, "wb") as stream:
-            req = urllib.request.Request(url, headers={"User-Agent": _USER_AGENT})
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _open(url, timeout) as resp:
                 if getattr(resp, "status", 200) != 200:
                     raise RuntimeError("liveware download non-200 response")
                 while True:
@@ -236,13 +431,10 @@ def _stream_download(fd: int, url: str, expected: str, deadline: float,
         result.set_exception(exc)
 
 
-def _download(url: str, dest: Path, *, sleep: Callable[[float], None] = time.sleep,
+def _download(url: str, dest: Path, expected: str, *,
+              sleep: Callable[[float], None] = time.sleep,
               monotonic: Callable[[], float] = time.monotonic) -> None:
-    asset = url.rsplit("/", 1)[-1]
-    expected = LIVEWARE_CLI_SHA256.get(asset)
-    if not expected:
-        logger.warning("ClawChat: no pinned liveware digest for %s", asset)
-        return
+    """Download ``url`` into ``dest`` only when its sha256 equals ``expected``."""
     deadline = monotonic() + _DOWNLOAD_DEADLINE
     for attempt in range(2):
         remaining = deadline - monotonic()
@@ -272,8 +464,7 @@ def _download(url: str, dest: Path, *, sleep: Callable[[float], None] = time.sle
                 os.chmod(tmp, 0o755)
                 with tmp.open("rb") as stream:
                     os.fsync(stream.fileno())
-            # Every writer publishes verified bytes. Another pin can replace
-            # them later; this process's resolver then fails closed by digest.
+            # Verified bytes only; a running process keeps its open inode.
             os.replace(tmp, dest)
             atomic_file.fsync_dir(dest.parent)
             return
@@ -281,7 +472,9 @@ def _download(url: str, dest: Path, *, sleep: Callable[[float], None] = time.sle
             if isinstance(exc, FutureTimeout) and (not result.done() or result.exception() is not exc):
                 cancelled.set()
                 raise TimeoutError("liveware download deadline exceeded") from None
-            if attempt or monotonic() + _DOWNLOAD_RETRY_DELAY >= deadline:
+            # A refused redirect is a policy failure, never a transient one.
+            if (attempt or isinstance(exc, LivewareRedirectRefused)
+                    or monotonic() + _DOWNLOAD_RETRY_DELAY >= deadline):
                 raise
             sleep(_DOWNLOAD_RETRY_DELAY)
         finally:
@@ -293,29 +486,108 @@ def _download(url: str, dest: Path, *, sleep: Callable[[float], None] = time.sle
                 result.add_done_callback(lambda _future, path=tmp: path.unlink(missing_ok=True))
 
 
+def _prune(root: Path, keep: set[str | None]) -> None:
+    """Best effort: drop version directories other than current and previous."""
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return
+    for child in children:
+        if child.name in keep or _VERSION_RE.fullmatch(child.name) is None:
+            continue
+        if child.is_dir() and not child.is_symlink():
+            # A binary still running on Windows stays until a later prune.
+            shutil.rmtree(child, ignore_errors=True)
+
+
+def _publish_legacy_copy(root: Path, version: str, digest: str) -> None:
+    """Keep ``<dir>/liveware[.exe]`` equal to the current verified binary.
+
+    Bundled skills written for the pinned-CLI layout run that flat path
+    directly. The plugin never resolves through it. Best effort: a copy that
+    cannot be replaced (e.g. a running ``.exe`` on Windows) stays until a
+    later check.
+    """
+    flat = root / liveware_binary_name()
+    if _verified_local(flat, digest, cached=False):
+        return
+    try:
+        data = _version_binary(root, version).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RuntimeError("current liveware binary changed before copying")
+        atomic_file.atomic_write_bytes(flat, data, mode=0o755)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ClawChat: liveware legacy path not updated (retried next check): %s: %s",
+                       type(exc).__name__, redact_display_text(exc))
+
+
+def _check_and_install(root: Path, asset: str) -> None:
+    """One update check; caller holds both install locks."""
+    current = read_current(root)
+    pinned = os.environ.get(LIVEWARE_CLI_VERSION_ENV, "").rstrip()
+    if pinned:
+        target = parse_version(pinned)
+        if target is None:
+            logger.warning("ClawChat: ignoring invalid %s (expected v<major>.<minor>.<patch>); "
+                           "liveware CLI update skipped", LIVEWARE_CLI_VERSION_ENV)
+            return
+    else:
+        raw = _fetch_small(LIVEWARE_BASE_URL + "version.txt", _VERSION_MAX_BYTES)
+        target = parse_version(raw.decode("utf-8"))
+        if target is None:
+            logger.warning("ClawChat: liveware version.txt is malformed; keeping current CLI")
+            return
+        if current and _version_key(target) < _version_key(current["version"]):
+            logger.warning("ClawChat: liveware version.txt %s is older than current %s; "
+                           "not downgrading", target, current["version"])
+            return
+    if current and current["version"] == target and _verified_local(
+            _version_binary(root, target), current["sha256"], cached=False):
+        _write_current(root, target, current["sha256"])
+        logger.info("ClawChat: liveware CLI %s is current sha256=%s", target, current["sha256"])
+        _publish_legacy_copy(root, target, current["sha256"])
+        return
+    release = f"{LIVEWARE_BASE_URL}releases/{target}/"
+    sums = _fetch_small(release + "SHA256SUMS", _SUMS_MAX_BYTES)
+    expected = parse_sha256sums(sums.decode("utf-8"), asset)
+    if expected is None:
+        logger.warning("ClawChat: liveware %s has no usable SHA256SUMS entry for %s; "
+                       "keeping current CLI", target, asset)
+        return
+    version_dir = root / target
+    version_dir.mkdir(mode=0o700, exist_ok=True)
+    dest = version_dir / liveware_binary_name()
+    if not _verified_local(dest, expected, cached=False):
+        _download(release + asset, dest, expected)
+        if not _verified_local(dest, expected, cached=False):
+            raise RuntimeError("liveware binary failed verification after install")
+    previous = current["version"] if current else None
+    _write_current(root, target, expected)
+    logger.info("ClawChat: liveware CLI switched to %s sha256=%s (previous %s)",
+                target, expected, previous or "none")
+    _publish_legacy_copy(root, target, expected)
+    _prune(root, {target, previous})
+
+
 def ensure_liveware_cli() -> None:
-    """Ensure a verified CLI on a background thread; never raise."""
+    """Run one update check; never raise. Failures keep the current CLI."""
     try:
         with _install_lock:
             if shutil.which("liveware") is not None:
                 return
-            d = liveware_dir()
             asset = platform_assets()
-            if asset is None or asset not in LIVEWARE_CLI_SHA256:
-                logger.warning("ClawChat: no pinned liveware asset for %s/%s",
+            if asset is None:
+                logger.warning("ClawChat: no liveware CLI build for %s/%s",
                                platform.system(), platform.machine())
                 return
-            dest = d / liveware_binary_name()
+            d = liveware_dir()
             d.mkdir(mode=0o700, parents=True, exist_ok=True)
             fd = os.open(d / ".install.lock", os.O_RDWR | os.O_CREAT, 0o600)
             locked = False
             try:
                 _lock_install_file(fd)
                 locked = True
-                if _verified_local(dest, asset, cached=False):
-                    return
-                _download(LIVEWARE_BASE_URL + asset, dest)
-                logger.info("ClawChat: verified liveware CLI downloaded to %s", d)
+                _check_and_install(d, asset)
             finally:
                 try:
                     if locked:
@@ -329,7 +601,7 @@ def ensure_liveware_cli() -> None:
 
 
 def ensure_liveware_cli_background() -> None:
-    """Run ensure_liveware_cli once on a daemon thread (non-blocking startup)."""
+    """Start the update thread once: check now, then every 24 hours."""
     global _started
     with _started_lock:
         if _started:
@@ -347,20 +619,22 @@ def _ensure_and_signal() -> None:
         ensure_liveware_cli()
     finally:
         _done_event.set()
+    while not _stop_event.wait(_RECHECK_INTERVAL):
+        ensure_liveware_cli()
 
 
-# Signals wait_liveware_cli_ready: the download attempt finished (either way).
+# Signals wait_liveware_cli_ready: the first check finished (either way).
 _done_event = threading.Event()
 _WAIT_CLI_READY_TIMEOUT = 300  # seconds; downloader is bounded by per-request timeouts
 
 
 async def wait_liveware_cli_ready() -> None:
-    """Await the background CLI download kicked off at plugin load.
+    """Await the first background CLI check kicked off at plugin load.
 
     The liveware-sample supervisor must call this before gating on
     resolve_liveware_path(): on a first-ever boot the supervisor starts while
     the ~28MB download is still in flight, and skipping there is permanent
-    for the process lifetime. Returns immediately when the download was never
+    for the process lifetime. Returns immediately when the check was never
     started (feature disabled at load) or already finished.
     """
     if not _started or _done_event.is_set():

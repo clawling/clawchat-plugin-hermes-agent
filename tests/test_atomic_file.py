@@ -304,12 +304,12 @@ def test_binary_download_syncs_permissions_before_publish(tmp_path, monkeypatch)
 
     monkeypatch.setattr(cli.threading, "Thread", InlineWorker)
     monkeypatch.setattr(cli, "_stream_download", stream_download)
-    monkeypatch.setattr(cli, "LIVEWARE_CLI_SHA256", {"placeholder": "placeholder-digest"})
     monkeypatch.setattr(cli.os, "fsync", record_sync)
     monkeypatch.setattr(cli.os, "chmod", record_chmod)
     monkeypatch.setattr(cli.os, "replace", record_replace)
     monkeypatch.setattr(af, "fsync_dir", record_dir)
-    cli._download("https://example.invalid/placeholder", dest, monotonic=lambda: 0)
+    cli._download("https://example.invalid/placeholder", dest, "placeholder-digest",
+                  monotonic=lambda: 0)
     assert events == ["file sync", "chmod", "file sync", "replace", "dir sync"]
     assert dest.read_bytes() == b"verified placeholder binary"
     assert stat.S_IMODE(dest.stat().st_mode) == 0o755

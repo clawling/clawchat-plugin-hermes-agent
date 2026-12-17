@@ -146,16 +146,18 @@ use the pinned `DEFAULT_SKILLS_REF`:
 | `/{ref}/livewares/manifest.json` | `liveware_sample.py` → `livewares_manifest_url` |
 | `/{ref}/livewares/{file_path}` | `liveware_sample.py` → `liveware_file_url` |
 
-`liveware_cli.py` → `ensure_liveware_cli` also downloads the OS/architecture
-asset with GET from `https://media.clawling.chat/liveware/{asset}` when the
-binary is unavailable locally (`LIVEWARE_BASE_URL`, `platform_assets`).
+`liveware_cli.py` → `ensure_liveware_cli` keeps the liveware CLI current
+(at startup and every 24 hours) with three GETs under
+`https://media.clawling.chat/liveware/` (`LIVEWARE_BASE_URL`): `version.txt`,
+then `releases/{version}/SHA256SUMS`, then `releases/{version}/{asset}`
+(`platform_assets`); see [CLI verification](../liveware-sample.md#cli-verification).
 
 ## Totals
 
 1 WebSocket endpoint + 50 fixed ClawChat REST endpoints (distinct verb + path,
 including 12 orchestration routes) + 2 dynamic media-download call sites
-(arbitrary remote URLs carried in message payloads) + 5 distribution-download
-URL patterns (four GitHub raw patterns and one Liveware binary pattern).
+(arbitrary remote URLs carried in message payloads) + 7 distribution-download
+URL patterns (four GitHub raw patterns and three Liveware CLI patterns).
 The two `/v1/agents/.../plugin-report` paths count as two endpoints
 (`report_plugin` picks one based on whether the caller is authenticated); the
 shared `/v1/moments/{moment_id}/comments` POST counts once.

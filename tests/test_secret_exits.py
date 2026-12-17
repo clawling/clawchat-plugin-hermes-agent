@@ -872,6 +872,13 @@ def test_liveware_download_failure_log_redacts(tmp_path, monkeypatch, caplog, as
     monkeypatch.setattr(liveware_cli, "liveware_dir", lambda: tmp_path)
     monkeypatch.setattr(liveware_cli, "platform_assets", lambda: "liveware-linux-amd64")
     monkeypatch.setattr(liveware_cli, "_verified_local", lambda *a, **k: False)
+    monkeypatch.setattr(liveware_cli, "read_current", lambda *a: None)
+    monkeypatch.delenv(liveware_cli.LIVEWARE_CLI_VERSION_ENV, raising=False)
+    # Metadata is served locally: this test must never reach the network.
+    metadata = {"version.txt": b"v0.0.1\n",
+                "SHA256SUMS": b"0" * 64 + b"  liveware-linux-amd64\n"}
+    monkeypatch.setattr(liveware_cli, "_fetch_small",
+                        lambda url, limit, **_: metadata[url.rsplit("/", 1)[-1]])
     monkeypatch.setattr(liveware_cli, "_download", fail)
     with caplog.at_level(logging.WARNING):
         liveware_cli.ensure_liveware_cli()
