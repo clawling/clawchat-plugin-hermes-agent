@@ -72,6 +72,11 @@ startup and then every 24 hours:
 4. Atomically write `current.json` = `{version, sha256, checkedAt}` (ISO
    UTC). Older version directories are deleted except the current and the
    previous one.
+5. Copy the verified binary to the flat path
+   `<HERMES_HOME>/clawchat/liveware/liveware[.exe]` (temporary file, fsync,
+   rename), which bundled skills run directly. If that file cannot be
+   replaced (a running `.exe` on Windows), the old copy stays and the next
+   check retries.
 
 The two metadata requests are retried once after 2s on network errors,
 timeouts, 429 and 5xx. Requests carry a non-default User-Agent, go only to
@@ -90,9 +95,9 @@ Failure handling:
   (no downgrade).
 - When the CDN is unreachable or a check fails, the cached current version
   keeps working. Without a valid `current.json` the CLI is unavailable, and
-  the sample's retry ladder applies (below). The flat
-  `<HERMES_HOME>/clawchat/liveware/liveware` from older plugin releases is
-  neither trusted nor deleted.
+  the sample's retry ladder applies (below). The plugin never resolves
+  through the flat path from step 5; a flat binary left by an older plugin
+  release is only overwritten once a release is installed.
 - `CLAWCHAT_LIVEWARE_CLI_VERSION=v<x>.<y>.<z>` pins one release for
   troubleshooting (unset by default). It skips `version.txt` and may go
   below the cached version; an invalid value logs a warning and skips the

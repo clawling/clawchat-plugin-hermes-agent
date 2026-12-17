@@ -588,6 +588,7 @@ of them default to off and none of them are written by activation.
 | `CLAWCHAT_LLM_CONTEXT_CAPTURE_OUTPUT` | same | Also capture the raw model output in the snapshot. |
 | `CLAWCHAT_LLM_CONTEXT_RELOAD_PROMPTS` | same | Re-read the prompt files on each turn instead of using the cached copy, so prompt edits take effect without a restart. |
 | `CLAWCHAT_LLM_CONTEXT_SNAPSHOT_DIR` | same | Snapshot root. Default `.clawchat-llm-context-debug` relative to the process CWD; snapshots land under `<root>/hermes/runs/`. |
+| `CLAWCHAT_LIVEWARE_CLI_VERSION` | `liveware_cli._check_and_install` | Pins the liveware CLI to one release (`v<major>.<minor>.<patch>`) instead of the CDN's latest, for troubleshooting; may go below the cached version. An invalid value logs a warning and skips the update. See [CLI verification](liveware-sample.md#cli-verification). |
 
 Snapshots contain prompts, message text, and (with the capture flags) model
 output — treat the snapshot directory as sensitive.

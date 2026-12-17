@@ -115,6 +115,9 @@ def test_latest_release_is_verified_cached_and_current(root, cdn, caplog):
         assert binary.stat().st_mode & 0o777 == 0o755
         assert (root / 'current.json').stat().st_mode & 0o777 == 0o600
     assert cli.resolve_liveware_path() == str(binary)
+    assert (root / 'liveware').read_bytes() == BODY  # flat copy for older skills
+    if os.name != 'nt':
+        assert (root / 'liveware').stat().st_mode & 0o777 == 0o755
     assert cdn.paths() == ['version.txt', f'releases/{V1}/SHA256SUMS', f'releases/{V1}/{ASSET}']
     assert [t for _, t in cdn.calls] == [10.0, 10.0, 60]
     assert V1 in caplog.text and sha(BODY) in caplog.text
@@ -167,14 +170,17 @@ def test_never_downgrades_on_rolled_back_pointer(root, cdn, caplog):
     assert cli.resolve_liveware_path() == str(root / V2 / 'liveware')
 
 
-@pytest.mark.parametrize('failure', ['network', 'status', 'malformed', 'too-large', 'not-found'])
+@pytest.mark.parametrize('failure', ['network', 'timeout', 'status', 'throttled', 'malformed',
+                                     'too-large', 'not-found'])
 def test_cdn_failure_keeps_cached_current(root, cdn, monkeypatch, caplog, failure):
     cdn.publish(V1, BODY)
     cli.ensure_liveware_cli()
     before = current(root)
     cdn.files['version.txt'] = {
         'network': OSError('placeholder network error'),
+        'timeout': TimeoutError('placeholder timeout'),
         'status': urllib.error.HTTPError('u', 503, 'busy', None, None),
+        'throttled': urllib.error.HTTPError('u', 429, 'slow down', None, None),
         'malformed': b'latest\n',
         'too-large': b'v' * 2048,
         'not-found': None,
@@ -185,13 +191,46 @@ def test_cdn_failure_keeps_cached_current(root, cdn, monkeypatch, caplog, failur
                         lambda url, limit: original(url, limit, sleep=sleeps.append))
     cdn.calls.clear()
     cli.ensure_liveware_cli()
-    retried = failure in ('network', 'status')
+    retried = failure in ('network', 'timeout', 'status', 'throttled')
     assert cdn.paths() == ['version.txt'] * (2 if retried else 1)
     assert sleeps == ([2.0] if retried else [])
     assert current(root)['version'] == before['version']
     assert current(root)['sha256'] == before['sha256']
     assert cli.resolve_liveware_path() == str(root / V1 / 'liveware')
     assert 'WARNING' in caplog.text
+
+
+def test_legacy_flat_path_tracks_current(root, cdn, monkeypatch, caplog):
+    """Older bundled skills run <dir>/liveware directly; it follows every switch."""
+    (root / 'liveware').write_bytes(b'obvious-placeholder-old-pinned-cli')
+    cdn.publish(V1, BODY)
+    cli.ensure_liveware_cli()
+    flat = root / 'liveware'
+    assert flat.read_bytes() == BODY
+    held = flat.open('rb')  # a command still running the flat copy (POSIX: same inode)
+    try:
+        cdn.publish(V2, BODY_NEW)
+        real_write = cli.atomic_file.atomic_write_bytes
+        monkeypatch.setattr(cli.atomic_file, 'atomic_write_bytes',
+                            lambda *a, **k: (_ for _ in ()).throw(PermissionError('placeholder in use')))
+        cli.ensure_liveware_cli()
+        # The switch itself succeeds; the busy flat copy is kept for now.
+        assert current(root)['version'] == V2
+        assert cli.resolve_liveware_path() == str(root / V2 / 'liveware')
+        assert flat.read_bytes() == BODY
+        assert 'legacy path not updated' in caplog.text
+        monkeypatch.setattr(cli.atomic_file, 'atomic_write_bytes', real_write)
+        cdn.calls.clear()
+        cli.ensure_liveware_cli()  # next check: version unchanged, flat copy caught up
+        assert cdn.paths() == ['version.txt']
+        assert flat.read_bytes() == BODY_NEW
+        if os.name != 'nt':
+            assert held.read() == BODY  # the running copy was never rewritten in place
+    finally:
+        held.close()
+    # The flat copy is never what the plugin itself resolves.
+    flat.write_bytes(b'tampered-placeholder-binary')
+    assert cli.resolve_liveware_path() == str(root / V2 / 'liveware')
 
 
 def test_never_installed_and_cdn_down_means_unavailable(root, cdn, monkeypatch, caplog):
@@ -255,7 +294,7 @@ def test_switch_keeps_running_binary_and_prunes_older_versions(root, cdn):
     cdn.publish(V3, b'obvious-placeholder-liveware-binary-v3')
     cli.ensure_liveware_cli()
     names = sorted(p.name for p in root.iterdir())
-    assert names == sorted(['.install.lock', 'current.json', 'unrelated', V2, V3])
+    assert names == sorted(['.install.lock', 'current.json', 'liveware', 'unrelated', V2, V3])
 
 
 def test_recheck_loop_runs_every_24_hours_until_stopped(monkeypatch):
@@ -334,6 +373,14 @@ def test_cross_host_redirect_refused_same_host_followed():
     followed = handler.redirect_request(request, Body(b''), 302, 'Found', {},
                                         'https://media.clawling.chat/liveware/releases/v0.0.57/x')
     assert followed.full_url.endswith('/releases/v0.0.57/x')
+    # Every hop counts, even a same-origin loop between two URLs.
+    hop = request
+    for n in range(3):
+        hop = handler.redirect_request(hop, Body(b''), 302, 'Found', {},
+                                       f'https://media.clawling.chat/liveware/{"ab"[n % 2]}')
+    with pytest.raises(cli.LivewareRedirectRefused, match='limit'):
+        handler.redirect_request(hop, Body(b''), 302, 'Found', {},
+                                 'https://media.clawling.chat/liveware/b')
 
 
 def test_open_rejects_foreign_url_and_final_redirect_target(monkeypatch):

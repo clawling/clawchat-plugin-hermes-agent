@@ -264,13 +264,20 @@ class _SameHostRedirect(urllib.request.HTTPRedirectHandler):
     max_redirections = _MAX_REDIRECTS
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if not _allowed_url(newurl):
+        # Count every hop: the stdlib limits only distinct URLs (and repeats).
+        hops = getattr(req, "_clawchat_redirect_hops", 0) + 1
+        if not _allowed_url(newurl) or hops > _MAX_REDIRECTS:
             try:
                 fp.close()
             except OSError:
                 pass
-            raise LivewareRedirectRefused("liveware redirect to another origin refused")
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+            raise LivewareRedirectRefused(
+                "liveware redirect to another origin refused" if hops <= _MAX_REDIRECTS
+                else "liveware redirect limit exceeded")
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            new._clawchat_redirect_hops = hops
+        return new
 
 
 _opener = urllib.request.build_opener(_SameHostRedirect())
@@ -467,6 +474,27 @@ def _prune(root: Path, keep: set[str | None]) -> None:
             shutil.rmtree(child, ignore_errors=True)
 
 
+def _publish_legacy_copy(root: Path, version: str, digest: str) -> None:
+    """Keep ``<dir>/liveware[.exe]`` equal to the current verified binary.
+
+    Bundled skills written for the pinned-CLI layout run that flat path
+    directly. The plugin never resolves through it. Best effort: a copy that
+    cannot be replaced (e.g. a running ``.exe`` on Windows) stays until a
+    later check.
+    """
+    flat = root / liveware_binary_name()
+    if _verified_local(flat, digest, cached=False):
+        return
+    try:
+        data = _version_binary(root, version).read_bytes()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise RuntimeError("current liveware binary changed before copying")
+        atomic_file.atomic_write_bytes(flat, data, mode=0o755)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ClawChat: liveware legacy path not updated (retried next check): %s: %s",
+                       type(exc).__name__, redact_display_text(exc))
+
+
 def _check_and_install(root: Path, asset: str) -> None:
     """One update check; caller holds both install locks."""
     current = read_current(root)
@@ -491,6 +519,7 @@ def _check_and_install(root: Path, asset: str) -> None:
             _version_binary(root, target), current["sha256"], cached=False):
         _write_current(root, target, current["sha256"])
         logger.info("ClawChat: liveware CLI %s is current sha256=%s", target, current["sha256"])
+        _publish_legacy_copy(root, target, current["sha256"])
         return
     release = f"{LIVEWARE_BASE_URL}releases/{target}/"
     sums = _fetch_small(release + "SHA256SUMS", _SUMS_MAX_BYTES)
@@ -510,6 +539,7 @@ def _check_and_install(root: Path, asset: str) -> None:
     _write_current(root, target, expected)
     logger.info("ClawChat: liveware CLI switched to %s sha256=%s (previous %s)",
                 target, expected, previous or "none")
+    _publish_legacy_copy(root, target, expected)
     _prune(root, {target, previous})
 
 
