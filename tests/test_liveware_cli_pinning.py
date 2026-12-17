@@ -211,8 +211,11 @@ def test_legacy_flat_path_tracks_current(root, cdn, monkeypatch, caplog):
     try:
         cdn.publish(V2, BODY_NEW)
         real_write = cli.atomic_file.atomic_write_bytes
-        monkeypatch.setattr(cli.atomic_file, 'atomic_write_bytes',
-                            lambda *a, **k: (_ for _ in ()).throw(PermissionError('placeholder in use')))
+        def busy_flat(path, *args, **kwargs):
+            if Path(path) == flat:
+                raise PermissionError('placeholder in use')
+            return real_write(path, *args, **kwargs)
+        monkeypatch.setattr(cli.atomic_file, 'atomic_write_bytes', busy_flat)
         cli.ensure_liveware_cli()
         # The switch itself succeeds; the busy flat copy is kept for now.
         assert current(root)['version'] == V2
