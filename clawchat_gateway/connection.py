@@ -540,7 +540,7 @@ class ClawChatConnection:
         self._rejected_refresh_reason: Any = _UNSET_REFRESH_REASON
         self._pending_refresh_rejection: tuple[str, str | None, int] | None = None
         self._refresh_rejection_flush_after = 0.0
-        self._database_status_published = False
+        self._database_status_owner: object | None = None
         self._ready_without_database_ws: Any = None
         self._database_recovery_reconnect = False
         # Token refresh (token-refresh spec §A/§B/§C). The manager is built on the
@@ -788,9 +788,9 @@ class ClawChatConnection:
 
     async def _ensure_database_status_published(self) -> None:
         """Initialize storage and publish gateway DB status once after owning the profile lock."""
-        if self._database_status_published or self._connect_device_id:
+        if self._database_status_owner is not None or self._connect_device_id:
             return
-        self._database_status_published = True
+        owner = self._database_status_owner = object()
         store = self._store
         if store is None:
             return
@@ -800,9 +800,9 @@ class ClawChatConnection:
             return
 
         def _init_and_publish() -> None:
-            # This thread can outlive a cancelled start; stop() releases ownership.
+            # This thread can outlive a stop and restart; only its own start may publish.
             init_fn()
-            publish_fn(self, lambda: not self._stopping)
+            publish_fn(owner, lambda: self._database_status_owner is owner)
 
         try:
             await asyncio.to_thread(_init_and_publish)
@@ -1558,10 +1558,10 @@ class ClawChatConnection:
             # A refresh request already in flight on a worker thread keeps its own
             # lease (``_build_refresh_client``), so releasing here never lets another
             # process refresh concurrently with it.
+            status_owner, self._database_status_owner = self._database_status_owner, None
             release_status = getattr(self._store, "release_status", None)
-            if callable(release_status):
-                release_status(self)
-            self._database_status_published = False
+            if status_owner is not None and callable(release_status):
+                release_status(status_owner)
             for held in self._instance_locks.values():
                 held.release()
             self._instance_locks.clear()

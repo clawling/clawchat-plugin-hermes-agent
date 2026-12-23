@@ -926,6 +926,38 @@ def test_status_record_removal_is_retried_and_stops_after_ownership_is_released(
     assert released_record.read_text(encoding="utf-8") == "successor"
 
 
+async def test_status_publication_from_a_replaced_start_is_ignored(monkeypatch, tmp_path):
+    store = ClawChatStore(tmp_path / "clawchat" / "fenced.sqlite")
+    monkeypatch.setattr(connection, "get_clawchat_store", lambda: store)
+    monkeypatch.setattr(connection, "hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(connection, "hermes_root", lambda: tmp_path)
+    conn = ClawChatConnection(
+        ClawChatConfig(websocket_url="wss://example.invalid/ws"), on_message=AsyncMock(),
+    )
+    entered, resume, finished = threading.Event(), threading.Event(), threading.Event()
+    real_publish = store.publish_status
+
+    def delayed_publish(owner, still_owner):
+        entered.set()
+        assert resume.wait(3.0)
+        real_publish(owner, still_owner)
+        finished.set()
+
+    monkeypatch.setattr(store, "publish_status", delayed_publish)
+    first_start = asyncio.create_task(conn._ensure_database_status_published())
+    await _async_until(entered.is_set)
+    first_start.cancel()
+    await conn.stop()
+    # Restarted, but another process now holds the profile lock.
+    conn._stopping = False
+    record = database_status_path(store.db_path)
+    record.write_text("successor", encoding="utf-8")
+    resume.set()
+    await _async_until(finished.is_set)
+    assert store._status_owner is None
+    assert record.read_text(encoding="utf-8") == "successor"
+
+
 def test_deferred_refresh_marker_never_replaces_a_newer_one(tmp_path):
     store = ClawChatStore(tmp_path / "markers.sqlite")
     key = {"platform": "hermes", "account_id": "default"}
