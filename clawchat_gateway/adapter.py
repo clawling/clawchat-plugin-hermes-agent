@@ -1342,6 +1342,7 @@ class ClawChatAdapter(BasePlatformAdapter):
         self._grant_dispatching_grants: dict[str, bool] = {}
         self._grant_group_grants: dict[str, bool] = {}
         self._request_wake_tasks: set[asyncio.Task] = set()
+        self._request_wake_recovery_pending = False
         self._grant_sessions: set[str] = set()
         self._grant_timeout_tasks: set[asyncio.Task[Any]] = set()
         self._grant_dispatch_started: dict[str, str] = {}
@@ -1412,6 +1413,9 @@ class ClawChatAdapter(BasePlatformAdapter):
         # Best-effort unpaired report: runs even before activation credentials.
         self._spawn_plugin_report(authenticated=False)
         await self._connection.start()
+        if getattr(getattr(self, "_store", None), "unavailable", False) is True:
+            # connect() can return before READY; the READY handler then recovers wakes.
+            self._request_wake_recovery_pending = True
         if not (
             self._clawchat_config.websocket_url
             and self._clawchat_config.token
@@ -1780,6 +1784,13 @@ class ClawChatAdapter(BasePlatformAdapter):
             await self._schedule_reconnect_conversation_refresh()
             if self._history and getattr(self, "_store", None) is not None:
                 self._history.begin_recovery()
+            if getattr(self, "_request_wake_recovery_pending", False):
+                self._request_wake_recovery_pending = False
+                tasks = getattr(self, "_request_wake_tasks", None)
+                task = asyncio.create_task(self._recover_request_wakes())
+                if tasks is not None:
+                    tasks.add(task)
+                    task.add_done_callback(tasks.discard)
         logger.info("clawchat state -> %s", state.value)
 
     async def _on_signal(self, frame: dict[str, Any]) -> None:
@@ -5337,6 +5348,15 @@ class ClawChatAdapter(BasePlatformAdapter):
 
     async def _recover_request_wakes(self):
         if self._clawchat_config.tool_grants != 'on':
+            self._request_wake_recovery_pending = False
+            return
+        store = getattr(self, '_store', None)
+        if store is not None and getattr(store, 'unavailable', False) is True:
+            self._request_wake_recovery_pending = True
+            logger.warning(
+                'clawchat access wake recovery deferred; database unavailable reason=%s',
+                getattr(store, 'unavailable_reason', None) or 'unavailable',
+            )
             return
         try:
             pending = self._store.recover_stale(account_id=self._account_id())
@@ -5345,7 +5365,10 @@ class ClawChatAdapter(BasePlatformAdapter):
             )
             if any(isinstance(result, BaseException) for result in results):
                 logger.warning('clawchat access wake recovery had an unsuccessful dispatch')
+            self._request_wake_recovery_pending = False
         except Exception:
+            if store is not None and getattr(store, 'unavailable', False) is True:
+                self._request_wake_recovery_pending = True
             logger.warning('clawchat access wake recovery failed', exc_info=True)
 
     async def _dispatch_request_wake(self, wake_key):

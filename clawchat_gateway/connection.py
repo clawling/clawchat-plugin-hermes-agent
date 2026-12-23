@@ -34,6 +34,7 @@ from clawchat_gateway.api_client import (
     url_has_userinfo,
 )
 from clawchat_gateway.config import ClawChatConfig
+from clawchat_gateway.database_status import format_db_error_reason
 from clawchat_gateway.hermes_home import hermes_home
 from clawchat_gateway import instance_lock, install_identity
 from clawchat_gateway.profile_collision import hermes_root
@@ -181,6 +182,7 @@ class _ChatRejectedError(RuntimeError):
 
 
 ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS = 2.0
+REFRESH_REJECTION_FLUSH_RETRY_SECONDS = 60.0
 
 # Protocol v2 §14.1: a `hello-fail` whose reason signals that the upstream auth
 # backend is *unavailable* (upstream 5xx / timeout) means the
@@ -536,6 +538,11 @@ class ClawChatConnection:
         self._rejected_activation_token: str | None = None
         self._rejected_refresh_fingerprint: str | None = None
         self._rejected_refresh_reason: Any = _UNSET_REFRESH_REASON
+        self._pending_refresh_rejection: tuple[str, str | None, int] | None = None
+        self._refresh_rejection_flush_after = 0.0
+        self._database_status_published = False
+        self._ready_without_database_ws: Any = None
+        self._database_recovery_reconnect = False
         # Token refresh (token-refresh spec §A/§B/§C). The manager is built on the
         # supervisor's running loop in ``start`` so its asyncio primitives bind to
         # the right loop; ``_activated_at_ms`` feeds the exp fallback (§A.0).
@@ -755,7 +762,8 @@ class ClawChatConnection:
                         fields=[("waited_seconds", round(time.monotonic() - waited_from, 3))],
                     ))
                     await self._set_state(ConnectionState.DISCONNECTED)
-                return True
+                await self._ensure_database_status_published()
+                return not self._stopping
             self._instance_lock_waiting = blocked
             self._instance_lock_waited = True
             now = time.monotonic()
@@ -777,6 +785,36 @@ class ClawChatConnection:
                 ))
             await asyncio.sleep(INSTANCE_LOCK_RETRY_SECONDS)
         return False
+
+    async def _ensure_database_status_published(self) -> None:
+        """Initialize storage and publish gateway DB status once after owning the profile lock."""
+        if self._database_status_published or self._connect_device_id:
+            return
+        self._database_status_published = True
+        store = self._store
+        if store is None:
+            return
+        init_fn = getattr(store, "initialize", None)
+        publish_fn = getattr(store, "publish_status", None)
+        if not callable(init_fn) or not callable(publish_fn):
+            return
+
+        def _init_and_publish() -> None:
+            # This thread can outlive a cancelled start; stop() releases ownership.
+            init_fn()
+            publish_fn(self, lambda: not self._stopping)
+
+        try:
+            await asyncio.to_thread(_init_and_publish)
+        except Exception as exc:  # noqa: BLE001 — status setup must not block connect
+            logger.debug(
+                "clawchat gateway database status publish skipped reason=%s",
+                format_db_error_reason(exc),
+            )
+
+    @staticmethod
+    def _store_is_unavailable(store: Any) -> bool:
+        return store is not None and getattr(store, "unavailable", False) is True
 
     def _clear_pending_permanent(self) -> None:
         self._pending_permanent_credentials = None
@@ -846,6 +884,8 @@ class ClawChatConnection:
             return "ok"
         try:
             if self._store is None:
+                raise RuntimeError("activation credential store unavailable")
+            if self._using_activation_db_credentials and self._store_is_unavailable(self._store):
                 raise RuntimeError("activation credential store unavailable")
             credentials = self._store.get_activation_credentials(
                 platform="hermes", account_id=self._account_id,
@@ -1240,18 +1280,24 @@ class ClawChatConnection:
             self._record_refresh_rejection(refresh_token, permanent_reason=permanent_reason)
             return True
         # Latch locally if the marker write fails. Persist before any clears.
-        self._rejected_refresh_fingerprint = refresh_token_fingerprint(refresh_token)
+        fingerprint = refresh_token_fingerprint(refresh_token)
+        self._rejected_refresh_fingerprint = fingerprint
         self._rejected_refresh_reason = permanent_reason
+        self._pending_refresh_rejection = None
+        rejected_at = int(time.time() * 1000)
+        written = False
         try:
-            written = self._store is not None and await asyncio.to_thread(
+            written = bool(self._store is not None and await asyncio.to_thread(
                 self._store.mark_revoked_refresh_token,
                 platform="hermes", account_id=self._account_id, refresh_token=refresh_token,
                 reason=permanent_reason,
-            )
+            ))
             if not written:
                 logger.warning("clawchat revoked-refresh marker write returned false")
         except Exception:  # noqa: BLE001
             logger.warning("clawchat revoked-refresh marker write failed")
+        if not written and self._rejected_refresh_fingerprint == fingerprint:
+            self._pending_refresh_rejection = (refresh_token, permanent_reason, rejected_at)
         return True
 
     def _record_refresh_rejection(
@@ -1259,15 +1305,20 @@ class ClawChatConnection:
     ) -> None:
         self._rejected_refresh_fingerprint = refresh_token_fingerprint(refresh_token)
         self._rejected_refresh_reason = permanent_reason
+        self._pending_refresh_rejection = None
+        rejected_at = int(time.time() * 1000)
+        written = False
         try:
-            written = self._store is not None and self._store.mark_revoked_refresh_token(
+            written = bool(self._store is not None and self._store.mark_revoked_refresh_token(
                 platform="hermes", account_id=self._account_id, refresh_token=refresh_token,
                 reason=permanent_reason,
-            )
+            ))
             if not written:
                 logger.warning("clawchat revoked-refresh marker write returned false")
         except Exception:  # noqa: BLE001
             logger.warning("clawchat revoked-refresh marker write failed")
+        if not written:
+            self._pending_refresh_rejection = (refresh_token, permanent_reason, rejected_at)
 
     def _log_discarded_refresh(self, reason: str) -> None:
         logger.info(
@@ -1507,6 +1558,10 @@ class ClawChatConnection:
             # A refresh request already in flight on a worker thread keeps its own
             # lease (``_build_refresh_client``), so releasing here never lets another
             # process refresh concurrently with it.
+            release_status = getattr(self._store, "release_status", None)
+            if callable(release_status):
+                release_status(self)
+            self._database_status_published = False
             for held in self._instance_locks.values():
                 held.release()
             self._instance_locks.clear()
@@ -1939,6 +1994,7 @@ class ClawChatConnection:
         while not self._stopping:
             if not await self._wait_for_instance_locks(profile_only=True):
                 break
+            self._flush_refresh_rejection()
             if not await self._wait_if_superseded():
                 break
             if self._activation_source_suspended:
@@ -2093,6 +2149,13 @@ class ClawChatConnection:
                 break
             if self._state == ConnectionState.AUTH_FAILED or self._activation_source_suspended:
                 continue
+            planned = self._database_recovery_reconnect
+            self._database_recovery_reconnect = False
+            if planned and not self._takeover_streak and not refusal_floor:
+                # Our own healthy close must not consume the retry budget.
+                retries = 0
+                delay_seconds = self._cfg.reconnect_initial_delay_ms / 1000.0
+                continue
             retries += 1
             if retries > max_retries:
                 break
@@ -2183,7 +2246,42 @@ class ClawChatConnection:
     def _stored_auto_logout_last_error(self) -> str:
         return auto_logout_last_error(self._stored_refresh_rejection_reason())
 
+    def _flush_refresh_rejection(self) -> bool:
+        """Persist a deferred revoked-refresh marker once local SQLite recovers."""
+        pending = self._pending_refresh_rejection
+        if pending is None:
+            return False
+        refresh_token, permanent_reason, rejected_at = pending
+        if refresh_token_fingerprint(refresh_token) != self._rejected_refresh_fingerprint:
+            self._pending_refresh_rejection = None
+            return False
+        store = self._store
+        if store is None or self._store_is_unavailable(store):
+            return False
+        now = time.monotonic()
+        if now < self._refresh_rejection_flush_after:
+            return False
+        # Failed store writes are logged; callers poll every few seconds.
+        self._refresh_rejection_flush_after = now + REFRESH_REJECTION_FLUSH_RETRY_SECONDS
+        try:
+            written = bool(store.mark_revoked_refresh_token(
+                platform="hermes",
+                account_id=self._account_id,
+                refresh_token=refresh_token,
+                reason=permanent_reason,
+                rejected_at=rejected_at,
+            ))
+        except Exception:  # noqa: BLE001 — retried later
+            return False
+        if written:
+            if self._pending_refresh_rejection == pending:
+                self._pending_refresh_rejection = None
+            self._refresh_rejection_flush_after = 0.0
+            return True
+        return False
+
     def _clear_refresh_rejection(self) -> None:
+        self._pending_refresh_rejection = None
         if not self._refresh_rejection_fingerprints():
             self._rejected_refresh_reason = _UNSET_REFRESH_REASON
             return
@@ -2293,6 +2391,7 @@ class ClawChatConnection:
             )
             self._activation_wait_logged = True
         while not self._stopping:
+            self._flush_refresh_rejection()
             if self._activation_source_suspended:
                 if not await self._wait_for_activation_source():
                     return False
@@ -2395,9 +2494,30 @@ class ClawChatConnection:
             await asyncio.sleep(ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS)
         return False
 
+    async def _reconnect_after_database_recovery(self, ws: Any) -> bool:
+        """Rerun READY work (history, greetings, notices, sample) on a new socket."""
+        if ws is None or self._ws is not ws or self._ready_without_database_ws is not ws:
+            return False
+        logger.info(format_ws_log(
+            event="local_database_recovered", account_id=self._account_id,
+            attempt=self._attempt, reconnect_count=self._reconnect_count,
+            state=self._state.value, action="reconnect",
+        ))
+        self._database_recovery_reconnect = True
+        try:
+            await asyncio.wait_for(ws.close(), timeout=_WS_CLOSE_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001
+            # Keep watching: a socket that survives must still see credential changes.
+            logger.warning("clawchat database-recovery socket close failed")
+            return False
+        self._ready_without_database_ws = None
+        return True
+
     async def _watch_activation_credentials(self) -> None:
+        watched_ws = self._ws
         while not self._stopping:
             await asyncio.sleep(ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS)
+            self._flush_refresh_rejection()
             if self._state != ConnectionState.READY:
                 continue
             # Observe deletion/rotation before refreshing with the old pair.
@@ -2405,6 +2525,11 @@ class ClawChatConnection:
             if status in ("changed", "revoked") or self._activation_source_suspended:
                 return
             if status == "unreadable":
+                continue
+            # After the recheck, so a recovered activation row wins over env.
+            if self._ready_without_database_ws is not None and not self._store_is_unavailable(self._store):
+                if await self._reconnect_after_database_recovery(watched_ws):
+                    return
                 continue
             # §A.1: no row is normal for env/extra bootstrap until refresh (§C.2).
             try:
@@ -2678,6 +2803,7 @@ class ClawChatConnection:
             if not self._connection_credentials_current():
                 return False
             self._ws = ws
+            self._ready_without_database_ws = None
             self._connection_epoch += 1
             if self._cfg.reliable_delivery_v2:
                 self._dispose_delivery_tracker()
@@ -2773,6 +2899,7 @@ class ClawChatConnection:
                 self._latch_superseded()
             self._cancel_message_retry_waits()
             self._ws = None
+            self._ready_without_database_ws = None
             self._read_task = None
             self._connection_credential_generation = None
             self._connection_token = None
@@ -3650,17 +3777,30 @@ class ClawChatConnection:
                     # This reader awaits registration before READY or reading the
                     # next frame. Even a delayed first write carries its hello's
                     # sequence, so a newer connection fences it transactionally.
+                    reg_error: str | None = None
                     try:
                         seq = (await asyncio.to_thread(
                             self._store.register_inbound_receipt_connection, account_id=self._account_id,
                             still_current=still_current,
                         )) if self._store is not None else None
-                    except Exception:
+                    except Exception as exc:
+                        reg_error = format_db_error_reason(exc)
                         seq = None
                     if seq == "cancelled" or not tracker.current() or self._stopping:
                         return
                     if type(seq) is not int or seq <= 0:
-                        logger.error("clawchat inbound receipt connection registration unavailable; closing socket")
+                        reason = reg_error
+                        if reason is None:
+                            if self._store is None:
+                                reason = "store_missing"
+                            elif self._store_is_unavailable(self._store):
+                                reason = getattr(self._store, "unavailable_reason", None) or "unavailable"
+                            else:
+                                reason = "registration_failed"
+                        logger.error(
+                            "clawchat inbound receipt connection registration unavailable reason=%s; closing socket",
+                            reason,
+                        )
                         self.receipt_write_failures += 1
                         self._dispose_delivery_tracker()
                         if self._hello_wait is not None and not self._hello_wait.done():
@@ -3674,6 +3814,9 @@ class ClawChatConnection:
             delivery_mode = payload.get("delivery_mode")
             self._hello_resolved_device_id = device_id if isinstance(device_id, str) else None
             self._hello_delivery_mode = delivery_mode if isinstance(delivery_mode, str) else None
+            self._ready_without_database_ws = (
+                self._ws if self._store_is_unavailable(self._store) else None
+            )
             await self._set_state(ConnectionState.READY)
             if not self._connection_credentials_current():
                 if self._ws is not None:

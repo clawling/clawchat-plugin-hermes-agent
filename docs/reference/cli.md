@@ -51,6 +51,14 @@ python "${HERMES_HOME:-$HOME/.hermes}/plugins/clawchat/clawchat_cli.py" activate
 (time, winner version, owner notice outcome), and the last lock holder record. Lock state is available for in-process gateways;
 a separate CLI process reports `unknown` because the record can outlive its holder.
 JSON also includes [`compression`](../configuration.md#effective-compression-point) settings and provenance; when a host cap overrides an explicitly set plugin cap, stderr prints one warning line.
+JSON also includes `local_database`, a read-only snapshot of the profile's local SQLite store (it never creates directories or databases and never runs migrations):
+
+- `state`: `"ok"`, `"not_created"`, `"pending_migrations"`, or `"unavailable"`. `pending_migrations` is normal between a plugin upgrade and the next gateway start; if it persists while the gateway runs, check its log and free disk space.
+- `source`: `"gateway"` when read from the sidecar `<db-filename>.status.json` published by the gateway, or `"probe"` when inspected directly by the CLI (opening the file read-only, checking `schema_migrations`, and checking write access on the file and its parent directory; for the default profile, a legacy SQLite file at `$HERMES_HOME/clawchat.sqlite` is probed if the new path does not yet exist).
+- When `state` is `"unavailable"`, the object also carries `reason` (an error classification without paths or raw exception text) and, for readable gateway records, `failed_at` (UTC ISO timestamp); stderr prints `clawchat: local database unavailable / 本地数据库不可用 (<reason>)`, while the exit code remains `0`.
+- An unreadable or malformed status file is reported as `state: "unavailable"`, `source: "gateway"`, `reason: "unreadable status record"`.
+- If the gateway exits while the database is unavailable, its sidecar status file remains on disk as the last recorded failure until the gateway recovers or restarts cleanly.
+
 `hermes clawchat reclaim` clears superseded state; a running gateway reconnects
 within 30 seconds, otherwise it connects on next startup. `/clawchat-reclaim` takes
 no arguments and also immediately wakes this process's waiting connections.

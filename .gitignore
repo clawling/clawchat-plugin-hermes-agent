@@ -423,3 +423,5 @@ CLAUDE.md
 !tests/test_interrupted_turn_notice.py
 # Bearer business-code auth rejection shares one gateway refresh and one REST retry.
 !tests/test_business_401_refresh.py
+# Local SQLite initialization retries in the background, publishes gateway status, and recovers runtime state.
+!tests/test_database_recovery.py
