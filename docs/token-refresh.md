@@ -363,6 +363,30 @@ takeover streak and applies these floors.
 
 ---
 
+### Refresh diagnostics
+
+Each Hermes connection logs the first occurrence of each distinct event and
+field combination at INFO, then at most once every 300 seconds. `suppressed`
+counts repeats since the previous entry. These entries omit credentials,
+URLs, user identifiers and exception messages.
+
+| Event | Fields and meaning |
+| --- | --- |
+| `refresh_skipped` | `trigger` is `startup`, `activation`, `hello_fail`, `proactive` or `rest`. The `code` identifies the guard below. |
+| `refresh_request_started` | The worker is calling the synchronous refresh client. `proxy` (urllib) and `ws_proxy` (websockets) report proxy selection for each destination as `yes`, `no` or `unknown`. This event does not confirm server receipt. |
+| `refresh_request_failed` | `code=error` and exception `type`, including the underlying reason type for `URLError`. |
+| `refresh_attempt_error` | `code=error` and exception `type` for an exception escaping the attempt, including device lookup, client setup or worker submission. Cancellation records only `code=cancelled`. |
+| `credential_watch_exited` | `reason` is `stopping`, `source_changed`, `source_revoked`, `source_suspended`, `database_recovery`, `not_ready`, `cancelled` or `error` (with `type`). |
+| `backoff_reset` | The supervisor resets the retry count and delay for `reason=stable_ready` or `reason=token_refreshed`. |
+
+Skip codes distinguish unavailable prerequisites (`no_manager`, `no_refresh_token`,
+`auth_failed`, `locks_not_held`, `installation_superseded`), source checks
+(`source_changed`, `source_revoked`, `source_suspended`), and manager decisions
+(`rejected_pair`, `min_interval`, `refresh_skipped` for a local pre-HTTP guard,
+`discarded` for a stale permanent failure). A late result can also report
+`credentials_changed` or `rotation_saved_superseded`. An outcome without a
+recognized code reports `unknown`.
+
 ## E. Device-id (refresh precondition)
 
 The refresh endpoint requires `X-Device-Id` equal to the **connect-time** device id.

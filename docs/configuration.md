@@ -505,7 +505,7 @@ These reconnect values are **fixed constants, not `extra.*` keys**
 
 | Constant | Value | Purpose |
 | --- | --- | --- |
-| `BACKOFF_RESET_AFTER_SECONDS` | `5.0` | READY time after which the exponential backoff resets to `reconnect_initial_delay_ms`. **Not applied when the connection ended in a takeover** — see below. |
+| `BACKOFF_RESET_AFTER_SECONDS` | `5.0` | Each connection that stays READY this long resets ordinary backoff once, to `reconnect_initial_delay_ms`, on a normal or exceptional disconnect. Consecutive retryable handshake rejections then double the delay up to `reconnect_max_delay_ms`. Close codes `4001`, `4002` and `4010` do not apply this reset. |
 | `TAKEOVER_BACKOFF_FLOOR_SECONDS` | `60.0` | Minimum wait before reconnecting after the server closed the socket with `4001` (a newer session for the same `(user_id, device_id)` took over). Doubles per consecutive eviction. |
 | `TAKEOVER_BACKOFF_MAX_SECONDS` | `600.0` | Ceiling for that escalation. |
 | `INSTANCE_LOCK_RETRY_SECONDS` | `30.0` | Retry a host-local lock while in STANDBY; these waits do not consume `reconnect_max_retries`. |

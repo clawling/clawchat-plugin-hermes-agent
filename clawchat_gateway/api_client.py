@@ -336,6 +336,7 @@ class ClawChatApiError(Exception):
     # True when agents_connect_with_retry already spent its single wait_retry
     # re-redeem and the server throttled again, so callers can say "do not loop".
     wait_retried: bool = False
+    cause_type: type | None = None
 
     def __str__(self) -> str:
         return redact_display_text(self.message)
@@ -1196,17 +1197,20 @@ class ClawChatApiClient:
                 redact_refresh_message(reason or exc, *secret_values, base_url=self._base_url),
                 path="/v1/auth/refresh",
                 connect_failed=connect_failed,
+                cause_type=type(reason),
             ) from None
         except TimeoutError as exc:
             raise ClawChatApiError(
                 "transport",
                 redact_refresh_message(exc, *secret_values, base_url=self._base_url) or "refresh request timed out",
                 path="/v1/auth/refresh",
+                cause_type=type(exc),
             ) from None
         except Exception as exc:  # noqa: BLE001
             raise ClawChatApiError(
                 "transport", redact_refresh_message(exc, *secret_values, base_url=self._base_url),
                 path="/v1/auth/refresh",
+                cause_type=type(exc),
             ) from None
 
         try:

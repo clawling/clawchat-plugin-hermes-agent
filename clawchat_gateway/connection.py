@@ -5,13 +5,17 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import enum
+import inspect
 import json
 import logging
 import math
 import os
 import random
 import socket
+import threading
 import time
+import urllib.error
+import urllib.request
 from collections import deque
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -70,6 +74,85 @@ from clawchat_gateway.ws_state import ReconnectTracker
 from clawchat_gateway import reliable_delivery
 
 logger = logging.getLogger("clawchat_gateway.connection")
+
+
+def _refresh_skip_code(outcome: RefreshOutcome) -> str:
+    # Keep manager-provided text out of both logs and limiter keys.
+    if type(outcome.code) is str and outcome.code in {
+        "installation_superseded", "locks_not_held", "source_suspended",
+        "source_changed", "source_revoked", "no_manager", "auth_failed",
+        "no_refresh_token", "rotation_saved_superseded", "credentials_changed",
+        "rejected_pair", "min_interval", "discarded", "refresh_skipped",
+    }:
+        return outcome.code
+    return "unknown"
+
+
+class _DiagnosticLimiter:
+    """One window per fixed event/fields pair, shared with refresh workers."""
+
+    def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
+        self._clock = clock
+        self._lock = threading.Lock()
+        self._windows: dict[tuple[str, str], tuple[float, int]] = {}
+
+    def take(self, event: str, fields: str) -> int | None:
+        """Return the suppressed count, or None to suppress this occurrence."""
+        key = (event, fields)
+        with self._lock:
+            now = self._clock()
+            previous = self._windows.get(key)
+            if previous is None:
+                # Fields are fixed codes and type names. Bound storage even on misuse.
+                if len(self._windows) >= 256:
+                    return None
+                suppressed = 0
+            else:
+                last, suppressed = previous
+                if now - last < 300:
+                    self._windows[key] = (last, suppressed + 1)
+                    return None
+            self._windows[key] = (now, 0)
+            return suppressed
+
+
+def _refresh_proxy(base_url: str) -> str:
+    try:
+        request = urllib.request.Request(base_url)
+        if not request.host:
+            return "unknown"
+        # urlopen reuses its opener. ProxyHandler captures the scheme mapping
+        # when installed, but checks the host bypass list on every request.
+        opener = getattr(urllib.request, "_opener", None)
+        if opener is None:
+            configured = bool(urllib.request.getproxies().get(request.type))
+        else:
+            handlers = opener.handle_open.get(request.type, ())
+            configured = any(isinstance(h, urllib.request.ProxyHandler) for h in handlers)
+        if not configured or urllib.request.proxy_bypass(request.host):
+            return "no"
+        return "yes"
+    except Exception:
+        return "unknown"
+
+
+def _websocket_proxy(url: str) -> str:
+    try:
+        if _ws_connect_impl is None:
+            return "unknown"
+        # websockets 13/14 do not select proxies. Use the installed client's
+        # own URI parser and proxy precedence when automatic selection exists.
+        proxy = inspect.signature(_ws_connect_impl).parameters.get("proxy")
+        if proxy is None or proxy.default is None:
+            return "no"
+        if proxy.default is not True:
+            return "unknown"
+        from websockets.uri import get_proxy, parse_uri
+
+        return "yes" if get_proxy(parse_uri(url)) is not None else "no"
+    except Exception:
+        return "unknown"
+
 
 HANDSHAKE_TIMEOUT_SECONDS = 10.0
 SUPERSEDED_CHECK_SECONDS = 30.0
@@ -528,6 +611,7 @@ class ClawChatConnection:
         self._inbound_lanes: dict[str, _InboundLane] = {}
         self._stable_ready_handle: asyncio.TimerHandle | None = None
         self._stable_ready_reset_done = False
+        self._diagnostic_limiter = _DiagnosticLimiter()
         self._activation_wait_logged = False
         self._using_activation_db_credentials = False
         self._credential_read_failures = 0
@@ -1051,6 +1135,16 @@ class ClawChatConnection:
             await self._recheck_activation_source()
         return not self._stopping
 
+    def _log_diagnostic(self, event: str, **fields: str) -> None:
+        suppressed = self._diagnostic_limiter.take(event, " ".join(fields.values()))
+        if suppressed is None:
+            return
+        logger.info(format_ws_log(
+            event=event, account_id="-", attempt=self._attempt,
+            reconnect_count=self._reconnect_count, state=self._state.value,
+            action="diagnose", fields=[*fields.items(), ("suppressed", suppressed)],
+        ))
+
     def _build_refresh_client(self) -> Any:
         from clawchat_gateway.api_client import ClawChatApiClient, ClawChatApiError, RefreshSkipped
 
@@ -1066,9 +1160,12 @@ class ClawChatConnection:
         refresh_sync = client._auth_refresh_sync
 
         def guarded_refresh_sync(*args: Any) -> Any:
+            proxy = _refresh_proxy(base_url)
+            ws_proxy = _websocket_proxy(request_config.websocket_url)
             # urllib's thread can survive cancellation/timeout of its coroutine.
             # Pin the OS locks through the actual request, including on stop().
             leases = []
+            started = False
             try:
                 for held in request_locks:
                     lease = held.retain()
@@ -1087,7 +1184,18 @@ class ClawChatConnection:
                         kind="installation_superseded", message="installation superseded",
                         connect_failed=True,
                     )
+                started = True
+                self._log_diagnostic("refresh_request_started", proxy=proxy, ws_proxy=ws_proxy)
                 return refresh_sync(*args)
+            except RefreshSkipped:
+                raise
+            except Exception as exc:
+                cause = exc.cause_type if isinstance(exc, ClawChatApiError) else None
+                if isinstance(exc, urllib.error.URLError):
+                    cause = type(exc.reason)
+                event = "refresh_request_failed" if started else "refresh_attempt_error"
+                self._log_diagnostic(event, code="error", type=(cause or type(exc)).__name__)
+                raise
             finally:
                 for lease in leases:
                     lease.release()
@@ -2056,7 +2164,7 @@ class ClawChatConnection:
                     and self._cfg.refresh_token
                     and is_token_near_expiry(self._cfg.token, self._activated_at_ms)
                 ):
-                    outcome = await self._attempt_refresh(close_ws_on_success=False)
+                    outcome = await self._attempt_refresh(close_ws_on_success=False, trigger="startup")
                     if (
                         outcome.status == "permanent"
                         or self._auth_failed
@@ -2079,6 +2187,7 @@ class ClawChatConnection:
                     continue
             if not self._instance_locks_ready() or self._auth_failed or self._activation_source_suspended or not self._has_connect_credentials():
                 continue
+            reset_reason = None
             try:
                 await self._set_state(ConnectionState.CONNECTING)
                 self._last_close_code = None
@@ -2134,14 +2243,18 @@ class ClawChatConnection:
                         # immediately with the new token (reset backoff) even if the
                         # socket did not stay READY long enough for the stable-ready
                         # reset — a refresh close is a planned swap, not a fault.
-                        delay_seconds = self._cfg.reconnect_initial_delay_ms / 1000.0
-                        retries = 0
+                        reset_reason = "token_refreshed" if self._refresh_pending_reconnect else "stable_ready"
                     reconnect_reason = "-"
                 self._refresh_pending_reconnect = False
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001
                 self._takeover_streak = 0
+                if self._stable_ready_reset_done and self._last_close_code not in {
+                    CLOSE_CODE_REPLACED, CLOSE_CODE_DUPLICATE_THROTTLED,
+                    CLOSE_CODE_SUPERSEDED_BY_OTHER_INSTALL,
+                }:
+                    reset_reason = "stable_ready"
                 reconnect_reason = self._safe_error_text(exc)
                 logger.warning(
                     format_ws_log(
@@ -2157,6 +2270,12 @@ class ClawChatConnection:
                         ],
                     )
                 )
+            if reset_reason is not None:
+                # A pre-READY rejection never arms a new stable timer.
+                self._stable_ready_reset_done = False
+                delay_seconds = self._cfg.reconnect_initial_delay_ms / 1000.0
+                retries = 0
+                self._log_diagnostic("backoff_reset", reason=reset_reason)
             if self._stopping:
                 break
             if self._state == ConnectionState.AUTH_FAILED or self._activation_source_suspended:
@@ -2482,7 +2601,7 @@ class ClawChatConnection:
                     and self._cfg.refresh_token
                     and is_token_near_expiry(self._cfg.token, self._activated_at_ms)
                 ):
-                    outcome = await self._attempt_refresh(close_ws_on_success=False)
+                    outcome = await self._attempt_refresh(close_ws_on_success=False, trigger="activation")
                     if (
                         outcome.status == "permanent"
                         or self._auth_failed
@@ -2534,6 +2653,17 @@ class ClawChatConnection:
         return True
 
     async def _watch_activation_credentials(self) -> None:
+        try:
+            reason = await self._credential_watch_loop()
+        except asyncio.CancelledError:
+            self._log_diagnostic("credential_watch_exited", reason="cancelled")
+            raise
+        except Exception as exc:
+            self._log_diagnostic("credential_watch_exited", reason="error", type=type(exc).__name__)
+            raise
+        self._log_diagnostic("credential_watch_exited", reason=reason)
+
+    async def _credential_watch_loop(self) -> str:
         watched_ws = self._ws
         while not self._stopping:
             await asyncio.sleep(ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS)
@@ -2554,14 +2684,18 @@ class ClawChatConnection:
             if status != "changed":
                 # Nothing was closed; an ordinary drop must still back off.
                 self._database_recovery_reconnect = False
-            if status in ("changed", "revoked") or self._activation_source_suspended:
-                return
+            if status == "changed":
+                return "source_changed"
+            if status == "revoked":
+                return "source_revoked"
+            if self._activation_source_suspended:
+                return "source_suspended"
             if status == "unreadable":
                 continue
             # After the recheck, so a recovered activation row wins over env.
             if self._ready_without_database_ws is not None and not self._store_is_unavailable(self._store):
                 if await self._reconnect_after_database_recovery(watched_ws):
-                    return
+                    return "database_recovery"
                 continue
             # §A.1: no row is normal for env/extra bootstrap until refresh (§C.2).
             try:
@@ -2571,7 +2705,8 @@ class ClawChatConnection:
             except Exception:  # noqa: BLE001
                 logger.warning("clawchat proactive refresh failed", exc_info=True)
             if self._state != ConnectionState.READY:
-                return
+                return "not_ready"
+        return "stopping"
 
     async def reactive_refresh(self) -> RefreshOutcome:
         """§A.2.1: run one single-flight refresh for a REST 401/403 retry.
@@ -2586,7 +2721,25 @@ class ClawChatConnection:
         """
         return await self._attempt_refresh(close_ws_on_success=False)
 
-    async def _attempt_refresh(self, *, close_ws_on_success: bool) -> RefreshOutcome:
+    async def _attempt_refresh(
+        self, *, close_ws_on_success: bool,
+        trigger: Literal["startup", "activation", "hello_fail", "proactive", "rest"] = "rest",
+    ) -> RefreshOutcome:
+        if close_ws_on_success:
+            trigger = "proactive"
+        try:
+            outcome = await self._run_refresh(close_ws_on_success=close_ws_on_success)
+        except asyncio.CancelledError:
+            self._log_diagnostic("refresh_attempt_error", code="cancelled")
+            raise
+        except Exception as exc:
+            self._log_diagnostic("refresh_attempt_error", code="error", type=type(exc).__name__)
+            raise
+        if outcome.status == "skipped":
+            self._log_diagnostic("refresh_skipped", code=_refresh_skip_code(outcome), trigger=trigger)
+        return outcome
+
+    async def _run_refresh(self, *, close_ws_on_success: bool) -> RefreshOutcome:
         """Run one single-flight token refresh and apply its result.
 
         On success: the manager has already persisted to BOTH stores (§0). Swap
@@ -2598,18 +2751,20 @@ class ClawChatConnection:
         the supervisor stops opening sockets with the dead token.
         """
         if self._allow_superseded_notice or self._install_is_blocked():
-            return RefreshOutcome(status="skipped", error="installation superseded; run hermes clawchat reclaim")
+            return RefreshOutcome(status="skipped", code="installation_superseded",
+                                  error="installation superseded; run hermes clawchat reclaim")
         if not self._instance_locks_ready():
-            return RefreshOutcome(status="skipped", error="instance locks not held")
+            return RefreshOutcome(status="skipped", code="locks_not_held", error="instance locks not held")
         if self._activation_source_suspended:
-            return RefreshOutcome(status="skipped", error="activation credential source suspended")
+            return RefreshOutcome(status="skipped", code="source_suspended", error="activation credential source suspended")
         source_status = await self._recheck_activation_source()
         if not self._instance_locks_ready():
-            return RefreshOutcome(status="skipped", error="instance locks not held")
+            return RefreshOutcome(status="skipped", code="locks_not_held", error="instance locks not held")
         if source_status in ("changed", "revoked") or self._activation_source_suspended:
-            return RefreshOutcome(status="skipped", error="activation credential source changed")
+            code = {"changed": "source_changed", "revoked": "source_revoked"}.get(source_status, "source_suspended")
+            return RefreshOutcome(status="skipped", code=code, error="activation credential source changed")
         if self._allow_superseded_notice or self._install_is_blocked():
-            return RefreshOutcome(status="skipped", error="installation superseded")
+            return RefreshOutcome(status="skipped", code="installation_superseded", error="installation superseded")
         manager = self._refresh_manager
         if not self._refresh_credentials_usable(self._cfg.refresh_token):
             stored_reason = self._stored_refresh_rejection_reason()
@@ -2620,9 +2775,10 @@ class ClawChatConnection:
                 permanent_reason=stored_reason,
             )
         if manager is None:
-            return RefreshOutcome(status="skipped", error="no refresh manager")
+            return RefreshOutcome(status="skipped", code="no_manager", error="no refresh manager")
         if self._auth_failed or not self._cfg.refresh_token:
-            return RefreshOutcome(status="skipped", error="no refresh credentials")
+            code = "auth_failed" if self._auth_failed else "no_refresh_token"
+            return RefreshOutcome(status="skipped", code=code, error="no refresh credentials")
         token = self._cfg.token
         refresh_token = self._cfg.refresh_token or None
         refresh_task = asyncio.create_task(manager.refresh(access_token=token, refresh_token=refresh_token))
@@ -2641,9 +2797,9 @@ class ClawChatConnection:
         superseded = self._install_is_blocked()
         if superseded and outcome.status != "success":
             self._refresh_pending_reconnect = False
-            return RefreshOutcome(status="skipped", error="installation superseded")
+            return RefreshOutcome(status="skipped", code="installation_superseded", error="installation superseded")
         if self._activation_source_suspended:
-            return RefreshOutcome(status="skipped", error="activation credential source suspended")
+            return RefreshOutcome(status="skipped", code="source_suspended", error="activation credential source suspended")
         if (
             outcome.status == "success"
             and not self._auth_failed
@@ -2654,7 +2810,8 @@ class ClawChatConnection:
             # Another single-flight waiter already adopted this result.
             if superseded:
                 self._refresh_pending_reconnect = False
-                return RefreshOutcome(status="skipped", error="rotation saved while installation superseded")
+                return RefreshOutcome(status="skipped", code="rotation_saved_superseded",
+                                      error="rotation saved while installation superseded")
             self._refresh_pending_reconnect = True
             if close_ws_on_success and self._ws is not None:
                 try:
@@ -2669,7 +2826,7 @@ class ClawChatConnection:
         ):
             # Revocation/activation may have happened while awaiting the HTTP
             # result or a coalesced refresh. Never restore the discarded pair.
-            return RefreshOutcome(status="skipped", error="refresh credentials changed")
+            return RefreshOutcome(status="skipped", code="credentials_changed", error="refresh credentials changed")
         if outcome.status == "success":
             # Persist already succeeded (§0). Swap in-memory token only now.
             self._credential_generation += 1
@@ -2697,7 +2854,8 @@ class ClawChatConnection:
                 )
             )
             if superseded:
-                return RefreshOutcome(status="skipped", error="rotation saved while installation superseded")
+                return RefreshOutcome(status="skipped", code="rotation_saved_superseded",
+                                      error="rotation saved while installation superseded")
             if close_ws_on_success and self._ws is not None:
                 try:
                     await self._ws.close()
@@ -3939,7 +4097,7 @@ class ClawChatConnection:
                         ],
                     )
                 )
-                outcome = await self._attempt_refresh(close_ws_on_success=False)
+                outcome = await self._attempt_refresh(close_ws_on_success=False, trigger="hello_fail")
                 if outcome.status == "success":
                     # New token persisted + swapped; reconnect with it (§D). The
                     # server already closed this socket on hello-fail.
@@ -3979,6 +4137,9 @@ class ClawChatConnection:
                     return
                 # Permanent handling is shared with startup, proactive and REST paths.
                 return
+            if token_rejected:
+                code = "no_manager" if self._refresh_manager is None else "no_refresh_token"
+                self._log_diagnostic("refresh_skipped", code=code, trigger="hello_fail")
             if not token_rejected:
                 # §3.5 forward-compat: the reason is not the exact terminal
                 # string, so the token is NOT known to be rejected — this is a
