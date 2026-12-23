@@ -465,7 +465,10 @@ async def test_supervisor_recovers_without_restart_once_database_opens(monkeypat
         await asyncio.wait_for(conn.stop(), timeout=3.0)
 
 
-async def test_legacy_ready_reconnects_with_recovered_activation_without_retry_budget(monkeypatch, tmp_path):
+@pytest.mark.parametrize("slow_close", [False, True])
+async def test_legacy_ready_reconnects_with_recovered_activation_without_retry_budget(
+    monkeypatch, tmp_path, slow_close,
+):
     """The planned close costs no retry, and the stored activation replaces env credentials."""
     _fast_retry(monkeypatch)
     monkeypatch.setattr(connection, "ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS", 0.01)
@@ -491,8 +494,16 @@ async def test_legacy_ready_reconnects_with_recovered_activation_without_retry_b
     monkeypatch.setattr(connection, "get_device_id", lambda: "test-device")
     sockets: list[_FakeWS] = []
 
+    class SlowCloseWS(_FakeWS):
+        async def close(self) -> None:
+            # The reader sees EOF first, so teardown cancels the closing task.
+            first = not self.closed
+            await super().close()
+            if first:
+                await asyncio.sleep(0.05)
+
     async def open_socket(*_args, **_kwargs):
-        sockets.append(_FakeWS({}))
+        sockets.append((SlowCloseWS if slow_close else _FakeWS)({}))
         return sockets[-1]
 
     monkeypatch.setattr(connection, "_ws_connect", open_socket)

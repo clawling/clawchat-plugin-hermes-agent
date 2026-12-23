@@ -2532,13 +2532,15 @@ class ClawChatConnection:
             recovered = (self._ready_without_database_ws is not None
                          and not self._store_is_unavailable(self._store))
             self._database_recovery_reconnect = recovered
-            status = None
             try:
                 status = await self._recheck_activation_source(include_bootstrap=True)
-            finally:
-                if status != "changed":
-                    # Nothing was closed; an ordinary drop must still back off.
-                    self._database_recovery_reconnect = False
+            except Exception:
+                self._database_recovery_reconnect = False
+                raise
+            # Cancellation keeps the flag: closing the socket tears this task down.
+            if status != "changed":
+                # Nothing was closed; an ordinary drop must still back off.
+                self._database_recovery_reconnect = False
             if status in ("changed", "revoked") or self._activation_source_suspended:
                 return
             if status == "unreadable":
