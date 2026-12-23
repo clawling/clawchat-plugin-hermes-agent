@@ -1,6 +1,7 @@
 """Refresh diagnostics report fixed decisions without credential-bearing text."""
 
 import asyncio
+import gc
 import logging
 import threading
 import urllib.request
@@ -276,6 +277,8 @@ async def test_attempt_errors_propagate(conn, stage, monkeypatch, caplog):
         monkeypatch.setattr(asyncio, "to_thread", AsyncMock(side_effect=error))
     with pytest.raises(type(error)):
         await conn.reactive_refresh()
+    gc.collect()
+    assert "never retrieved" not in caplog.text
     [record] = records(caplog, "refresh_attempt_error")
     if stage == "cancelled":
         assert "code=cancelled " in record.message and "type=" not in record.message

@@ -235,6 +235,9 @@ class RefreshManager:
                     future.cancel()
                 else:
                     future.set_exception(exc)
+                    # Mark it retrieved: with no coalesced waiter asyncio would log
+                    # the raw exception text at GC. Awaiters still receive it.
+                    future.exception()
             raise
         finally:
             self._in_flight = None
