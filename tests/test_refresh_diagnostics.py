@@ -112,6 +112,47 @@ async def test_near_expiry_generic_rejection_reports_skip(conn, code, monkeypatc
     check_skip(caplog, code, "hello_fail")
 
 
+@pytest.mark.parametrize("code,reason", [
+    ("not_due", "nonce mismatch"),
+    ("auth_unavailable", "remote auth service unavailable"),
+    ("credentials_changed", "authentication failed"),
+])
+async def test_rejection_without_refresh_reports_why(conn, code, reason, monkeypatch, caplog):
+    monkeypatch.setattr(connection, "is_token_near_expiry", lambda *a, **kw: False)
+    refresh = AsyncMock()
+    monkeypatch.setattr(conn._refresh_manager, "refresh", refresh)
+    if code == "credentials_changed":
+        monkeypatch.setattr(conn, "_connection_credentials_current", lambda: False)
+    for _ in range(2):
+        await conn._maybe_finish_handshake({"event": "hello-fail", "payload": {"reason": reason}})
+    refresh.assert_not_awaited()
+    assert not conn._stopping
+    check_skip(caplog, code, "hello_fail")
+
+
+@pytest.mark.parametrize("change", ["credentials", "superseded"])
+async def test_ownership_lost_while_logging_blocks_the_request(conn, change, monkeypatch, caplog):
+    urlopen = Mock()
+    monkeypatch.setattr(api, "urlopen", urlopen)
+    log = conn._log_diagnostic
+
+    def slow_log(event, **fields):
+        log(event, **fields)
+        if event == "refresh_request_started":
+            if change == "credentials":
+                conn._cfg = replace(conn.config, refresh_token="placeholder-other")
+            else:
+                conn._superseded = True
+
+    monkeypatch.setattr(conn, "_log_diagnostic", slow_log)
+    client = conn._build_refresh_client()
+    with pytest.raises(api.ClawChatApiError if change == "credentials" else api.RefreshSkipped):
+        await client.auth_refresh(refresh_token=REFRESH, device_id="placeholder-device")
+    urlopen.assert_not_called()
+    assert len(records(caplog, "refresh_request_started")) == 1
+    assert not records(caplog, "refresh_request_failed")
+
+
 @pytest.mark.parametrize("due", [True, False])
 @pytest.mark.parametrize("code", ["source_suspended", "no_manager", "no_refresh_token"])
 async def test_proactive_skip_is_reported_only_when_due(conn, code, due, monkeypatch, caplog):

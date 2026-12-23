@@ -1172,6 +1172,9 @@ class ClawChatConnection:
                     if lease is None:
                         raise ClawChatApiError(kind="instance_lock", message="instance locks released", connect_failed=True)
                     leases.append(lease)
+                # Log before the final checks: a slow handler must not separate
+                # them from the request they guard.
+                self._log_diagnostic("refresh_request_started", proxy=proxy, ws_proxy=ws_proxy)
                 if (
                     not self._instance_locks_ready()
                     or self._cfg.refresh_token != request_config.refresh_token
@@ -1185,7 +1188,6 @@ class ClawChatConnection:
                         connect_failed=True,
                     )
                 started = True
-                self._log_diagnostic("refresh_request_started", proxy=proxy, ws_proxy=ws_proxy)
                 return refresh_sync(*args)
             except RefreshSkipped:
                 raise
@@ -2273,6 +2275,8 @@ class ClawChatConnection:
             if reset_reason is not None:
                 # A pre-READY rejection never arms a new stable timer.
                 self._stable_ready_reset_done = False
+                # An abnormal close skips the clear above; one reset spends both.
+                self._refresh_pending_reconnect = False
                 delay_seconds = self._cfg.reconnect_initial_delay_ms / 1000.0
                 retries = 0
                 self._log_diagnostic("backoff_reset", reason=reset_reason)
@@ -4030,6 +4034,7 @@ class ClawChatConnection:
             if not self._connection_credentials_current():
                 # A late hello-fail for a superseded attempt must not reject or
                 # clear the credentials that replaced it; just drop the socket.
+                self._log_diagnostic("refresh_skipped", code="credentials_changed", trigger="hello_fail")
                 if self._ws is not None:
                     await self._close_stale_connection(self._ws)
                 return
@@ -4049,6 +4054,7 @@ class ClawChatConnection:
                 # §14.1 (5xx / auth backend unavailable): keep the token, do NOT
                 # stop or discard credentials — let the supervisor backoff and
                 # reconnect with the same token.
+                self._log_diagnostic("refresh_skipped", code="auth_unavailable", trigger="hello_fail")
                 logger.warning(
                     format_ws_log(
                         event="auth_unavailable",
@@ -4141,9 +4147,9 @@ class ClawChatConnection:
                     return
                 # Permanent handling is shared with startup, proactive and REST paths.
                 return
-            if token_rejected or near_expiry:
-                code = "no_manager" if self._refresh_manager is None else "no_refresh_token"
-                self._log_diagnostic("refresh_skipped", code=code, trigger="hello_fail")
+            code = ("not_due" if not (token_rejected or near_expiry)
+                    else "no_manager" if self._refresh_manager is None else "no_refresh_token")
+            self._log_diagnostic("refresh_skipped", code=code, trigger="hello_fail")
             if not token_rejected:
                 # §3.5 forward-compat: the reason is not the exact terminal
                 # string, so the token is NOT known to be rejected — this is a

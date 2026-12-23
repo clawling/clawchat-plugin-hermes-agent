@@ -48,7 +48,7 @@ async def drive(conn, monkeypatch, events):
             await conn._maybe_finish_handshake({
                 "event": "hello-fail", "payload": {"reason": "authentication failed"},
             })
-        if event == "pending_error":
+        if event.endswith("pending_error"):
             conn._refresh_pending_reconnect = True
         if event.endswith("error"):
             raise OSError("disconnected")
@@ -98,6 +98,11 @@ async def test_refresh_success_resets_without_ready(conn, monkeypatch, caplog):
 
 async def test_exception_ignores_pending_refresh(conn, monkeypatch):
     assert await drive(conn, monkeypatch, ["error", "pending_error", "error"]) == [0.5, 1, 2]
+
+
+async def test_stable_exception_spends_pending_refresh_too(conn, monkeypatch):
+    events = ["error", "error", "stable_pending_error", "reject", "reject"]
+    assert await drive(conn, monkeypatch, events) == [0.5, 1, 0.5, 1, 2]
 
 
 @pytest.mark.parametrize("code", [4001, 4002])
