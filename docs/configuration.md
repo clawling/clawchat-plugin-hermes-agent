@@ -613,7 +613,7 @@ Plugin SQLite lives under `$HERMES_HOME/clawchat/`: `clawchat.sqlite` for the de
 
 ### Local database recovery
 
-When SQLite initialization fails, the store marks itself unavailable and retries in a background daemon thread with exponential backoff (starting at 1 s, doubling up to 60 s) until initialization succeeds. The plugin never deletes, renames, or recreates an existing or corrupted database file. While unavailable, `hermes clawchat status` reports `local_database.state: "unavailable"` with a short reason and stderr notice; once the underlying issue is resolved, the running gateway recovers automatically without requiring a restart.
+When SQLite initialization fails, the store marks itself unavailable and retries in a background daemon thread with exponential backoff (starting at 1 s, doubling up to 60 s) until initialization succeeds. The plugin never deletes, renames, or recreates a corrupted database file; a legacy file without a valid SQLite header is left in place instead of being relocated. Damage beyond the header is detected after relocation, which moves the file without changing its contents. While unavailable, `hermes clawchat status` reports `local_database.state: "unavailable"` with a short reason and stderr notice; once the underlying issue is resolved, the running gateway recovers automatically without requiring a restart.
 
 If the database stays unavailable, check:
 

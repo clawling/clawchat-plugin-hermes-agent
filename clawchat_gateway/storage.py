@@ -47,11 +47,15 @@ def _private_mode(path: Path, mode: int) -> None:
         with _mode_warning_lock:
             if not _mode_warning_emitted:
                 _mode_warning_emitted = True
-                logger.warning("clawchat credential storage chmod failed: %s", path.name)
+                logger.warning(
+                    "clawchat credential storage chmod failed: %s",
+                    "data directory" if path.is_dir() else "database file",
+                )
 
 
 DB_FILENAME = "clawchat.sqlite"
 CLAWCHAT_DIRNAME = "clawchat"
+_SQLITE_HEADER = b"SQLite format 3\x00"
 _PROFILE_SAFE = re.compile(r"[^A-Za-z0-9_-]+")
 BOOTSTRAP_CLAIM_STALE_AFTER_MS = 10 * 60 * 1000
 INIT_RETRY_INITIAL_SECONDS = 1.0
@@ -1808,12 +1812,26 @@ class ClawChatStore:
     def mark_revoked_refresh_token(
         self, *, platform: str, account_id: str, refresh_token: str,
         reason: str | None = None, rejected_at: int | None = None,
+        still_current: Callable[[], bool] = lambda: True,
     ) -> bool:
-        """``rejected_at`` dates a deferred write; it never replaces a newer marker."""
+        """``rejected_at`` dates a deferred write, which yields to anything newer.
+
+        ``still_current`` runs under the write lock, so a clear that already
+        dropped the request cannot be undone by a late writer.
+        """
         fingerprint = refresh_token_fingerprint(refresh_token)
         stored_reason = reason if type(reason) is str and reason else None
 
         def write(conn: sqlite3.Connection) -> bool:
+            if rejected_at is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not still_current():
+                    return False
+                if conn.execute(
+                    "SELECT 1 FROM activations WHERE platform = ? AND account_id = ? AND activated_at > ?",
+                    (platform, account_id, rejected_at),
+                ).fetchone():
+                    return True
             conn.execute(
                 """INSERT INTO revoked_refresh_tokens
                    (platform, account_id, fingerprint, rejected_at, reason) VALUES (?, ?, ?, ?, ?)
@@ -1821,7 +1839,7 @@ class ClawChatStore:
                    fingerprint = excluded.fingerprint,
                    rejected_at = excluded.rejected_at,
                    reason = excluded.reason
-                   WHERE ? OR excluded.rejected_at >= revoked_refresh_tokens.rejected_at""",
+                   WHERE ? OR excluded.rejected_at > revoked_refresh_tokens.rejected_at""",
                 (platform, account_id, fingerprint,
                  _now_ms() if rejected_at is None else rejected_at, stored_reason, rejected_at is None),
             )
@@ -3306,6 +3324,11 @@ class ClawChatStore:
         legacy = target.parent.parent / DB_FILENAME
         if legacy == target or not legacy.exists():
             return
+        with legacy.open("rb") as stream:
+            header = stream.read(len(_SQLITE_HEADER))
+        if header and header != _SQLITE_HEADER:
+            # Leave a damaged database where the operator can find it.
+            raise sqlite3.DatabaseError("legacy file is not a database")
         try:
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _private_mode(target.parent, 0o700)

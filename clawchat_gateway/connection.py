@@ -543,6 +543,7 @@ class ClawChatConnection:
         self._database_status_owner: object | None = None
         self._ready_without_database_ws: Any = None
         self._database_recovery_reconnect = False
+        self._database_blocked_ready = False
         # Token refresh (token-refresh spec §A/§B/§C). The manager is built on the
         # supervisor's running loop in ``start`` so its asyncio primitives bind to
         # the right loop; ``_activated_at_ms`` feeds the exp fallback (§A.0).
@@ -1994,7 +1995,7 @@ class ClawChatConnection:
         while not self._stopping:
             if not await self._wait_for_instance_locks(profile_only=True):
                 break
-            self._flush_refresh_rejection()
+            await self._flush_refresh_rejection()
             if not await self._wait_if_superseded():
                 break
             if self._activation_source_suspended:
@@ -2156,7 +2157,10 @@ class ClawChatConnection:
                 retries = 0
                 delay_seconds = self._cfg.reconnect_initial_delay_ms / 1000.0
                 continue
-            retries += 1
+            database_blocked, self._database_blocked_ready = self._database_blocked_ready, False
+            if not database_blocked:
+                # Local storage failures heal in the background; the retry budget is for the network.
+                retries += 1
             if retries > max_retries:
                 break
             await self._set_state(ConnectionState.RECONNECTING)
@@ -2246,7 +2250,7 @@ class ClawChatConnection:
     def _stored_auto_logout_last_error(self) -> str:
         return auto_logout_last_error(self._stored_refresh_rejection_reason())
 
-    def _flush_refresh_rejection(self) -> bool:
+    async def _flush_refresh_rejection(self) -> bool:
         """Persist a deferred revoked-refresh marker once local SQLite recovers."""
         pending = self._pending_refresh_rejection
         if pending is None:
@@ -2264,17 +2268,20 @@ class ClawChatConnection:
         # Failed store writes are logged; callers poll every few seconds.
         self._refresh_rejection_flush_after = now + REFRESH_REJECTION_FLUSH_RETRY_SECONDS
         try:
-            written = bool(store.mark_revoked_refresh_token(
+            # Off the event loop: a contended SQLite write can wait for seconds.
+            written = bool(await asyncio.to_thread(
+                store.mark_revoked_refresh_token,
                 platform="hermes",
                 account_id=self._account_id,
                 refresh_token=refresh_token,
                 reason=permanent_reason,
                 rejected_at=rejected_at,
+                still_current=lambda: self._pending_refresh_rejection is pending,
             ))
         except Exception:  # noqa: BLE001 — retried later
             return False
         if written:
-            if self._pending_refresh_rejection == pending:
+            if self._pending_refresh_rejection is pending:
                 self._pending_refresh_rejection = None
             self._refresh_rejection_flush_after = 0.0
             return True
@@ -2391,7 +2398,7 @@ class ClawChatConnection:
             )
             self._activation_wait_logged = True
         while not self._stopping:
-            self._flush_refresh_rejection()
+            await self._flush_refresh_rejection()
             if self._activation_source_suspended:
                 if not await self._wait_for_activation_source():
                     return False
@@ -2517,11 +2524,21 @@ class ClawChatConnection:
         watched_ws = self._ws
         while not self._stopping:
             await asyncio.sleep(ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS)
-            self._flush_refresh_rejection()
+            await self._flush_refresh_rejection()
             if self._state != ConnectionState.READY:
                 continue
             # Observe deletion/rotation before refreshing with the old pair.
-            status = await self._recheck_activation_source(include_bootstrap=True)
+            # Adopting a recovered activation closes the socket inside the recheck.
+            recovered = (self._ready_without_database_ws is not None
+                         and not self._store_is_unavailable(self._store))
+            self._database_recovery_reconnect = recovered
+            status = None
+            try:
+                status = await self._recheck_activation_source(include_bootstrap=True)
+            finally:
+                if status != "changed":
+                    # Nothing was closed; an ordinary drop must still back off.
+                    self._database_recovery_reconnect = False
             if status in ("changed", "revoked") or self._activation_source_suspended:
                 return
             if status == "unreadable":
@@ -2804,6 +2821,8 @@ class ClawChatConnection:
                 return False
             self._ws = ws
             self._ready_without_database_ws = None
+            self._database_recovery_reconnect = False
+            self._database_blocked_ready = False
             self._connection_epoch += 1
             if self._cfg.reliable_delivery_v2:
                 self._dispose_delivery_tracker()
@@ -3778,6 +3797,8 @@ class ClawChatConnection:
                     # next frame. Even a delayed first write carries its hello's
                     # sequence, so a newer connection fences it transactionally.
                     reg_error: str | None = None
+                    # Sampled first: recovery can finish while this attempt fails.
+                    database_blocked = self._store_is_unavailable(self._store)
                     try:
                         seq = (await asyncio.to_thread(
                             self._store.register_inbound_receipt_connection, account_id=self._account_id,
@@ -3789,6 +3810,9 @@ class ClawChatConnection:
                     if seq == "cancelled" or not tracker.current() or self._stopping:
                         return
                     if type(seq) is not int or seq <= 0:
+                        self._database_blocked_ready = (
+                            database_blocked or self._store_is_unavailable(self._store)
+                        )
                         reason = reg_error
                         if reason is None:
                             if self._store is None:

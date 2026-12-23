@@ -145,6 +145,10 @@ def read_database_status(
         }
 
     if not exists:
+        # Nothing here yet, and the gateway could neither create it nor say so.
+        existing = next((p for p in probe_path.absolute().parents if p.exists()), None)
+        if existing is not None and not os.access(existing, os.W_OK):
+            return {"state": "unavailable", "source": "probe", "reason": "not writable"}
         return {"state": "not_created", "source": "probe"}
 
     try:

@@ -314,6 +314,18 @@ def test_retry_resets_db_path_after_failed_legacy_relocation(monkeypatch, tmp_pa
     assert creds is not None and creds.user_id == "usr_legacy_agent"
 
 
+def test_damaged_legacy_database_is_not_relocated(monkeypatch, tmp_path):
+    monkeypatch.setattr(storage, "INIT_RETRY_INITIAL_SECONDS", 60.0)
+    legacy = tmp_path / "clawchat.sqlite"
+    legacy.write_bytes(b"damaged placeholder content")
+    store = ClawChatStore(tmp_path / "clawchat" / "clawchat.sqlite")
+    store.initialize()
+    assert store.unavailable
+    assert store.unavailable_reason == "DatabaseError"
+    assert legacy.read_bytes() == b"damaged placeholder content"
+    assert not store.db_path.exists()
+
+
 def test_retry_thread_exits_when_store_is_garbage_collected(monkeypatch, tmp_path):
     monkeypatch.setattr(storage, "INIT_RETRY_INITIAL_SECONDS", 60.0)
     monkeypatch.setattr(storage, "INIT_RETRY_MAX_SECONDS", 60.0)
@@ -435,7 +447,7 @@ async def test_supervisor_recovers_without_restart_once_database_opens(monkeypat
     conn = ClawChatConnection(ClawChatConfig(
         websocket_url="wss://example.invalid/ws", token=FAKE_SECRETS["access"], refresh_token="",
         user_id="usr_test_agent", owner_user_id="usr_test_owner", reliable_delivery_v2=True,
-        reconnect_initial_delay_ms=10, reconnect_max_delay_ms=20,
+        reconnect_initial_delay_ms=10, reconnect_max_delay_ms=20, reconnect_max_retries=1,
     ), on_message=handler)
     status_file = database_status_path(db_path)
     try:
@@ -487,7 +499,7 @@ async def test_legacy_ready_reconnects_with_recovered_activation_without_retry_b
     conn = ClawChatConnection(ClawChatConfig(
         websocket_url="wss://example.invalid/ws", token=FAKE_SECRETS["access"] + "-env", refresh_token="",
         user_id="usr_test_agent", owner_user_id="usr_test_owner", reliable_delivery_v2=False,
-        reconnect_initial_delay_ms=10, reconnect_max_delay_ms=20, reconnect_max_retries=1,
+        reconnect_initial_delay_ms=10, reconnect_max_delay_ms=20, reconnect_max_retries=0,
     ), on_message=AsyncMock())
     try:
         await conn.start()
@@ -755,7 +767,7 @@ def test_logs_and_status_file_contain_no_temp_paths_or_exception_body(monkeypatc
     db_path = db_dir / "clawchat.sqlite"
     legacy_path = tmp_path / "unique-temp-marker-dir" / "clawchat.sqlite"
     legacy_path.parent.mkdir(parents=True, exist_ok=True)
-    legacy_path.write_bytes(b"placeholder")
+    legacy_path.write_bytes(b"SQLite format 3\x00placeholder")
 
     def fail_replace(self, dst):
         raise PermissionError(f"{secret_body} {self}")
@@ -967,6 +979,18 @@ def test_deferred_refresh_marker_never_replaces_a_newer_one(tmp_path):
     assert store.mark_revoked_refresh_token(**key, refresh_token="placeholder-latest")
     assert store.get_revoked_refresh_fingerprint(**key) == refresh_token_fingerprint("placeholder-latest")
 
+    # A clear that dropped the request, or a newer activation, also wins.
+    assert store.clear_revoked_refresh_token(**key)
+    late = {**key, "refresh_token": "placeholder-late", "rejected_at": 5}
+    assert store.mark_revoked_refresh_token(**late, still_current=lambda: False) is False
+    assert store.get_revoked_refresh_fingerprint(**key) is None
+    store.upsert_activation(
+        **key, user_id="usr_test_agent", owner_user_id="usr_test_owner", conversation_id="cnv_owner",
+        access_token=FAKE_SECRETS["access"], refresh_token=FAKE_SECRETS["refresh"],
+    )
+    assert store.mark_revoked_refresh_token(**late) is True
+    assert store.get_revoked_refresh_fingerprint(**key) is None
+
 
 def test_read_database_status_probe_variants_and_unpublished_store(monkeypatch, tmp_path):
     # Unwritable probe.
@@ -989,6 +1013,14 @@ def test_read_database_status_probe_variants_and_unpublished_store(monkeypatch, 
         "state": "unavailable",
         "source": "probe",
         "reason": "not writable",
+    }
+    monkeypatch.setattr(database_status.os, "access", real_access)
+
+    # No database yet, in a place where the gateway cannot create one.
+    absent = tmp_path / "absent" / "clawchat" / "clawchat.sqlite"
+    monkeypatch.setattr(database_status.os, "access", lambda *_a: False)
+    assert read_database_status(absent) == {
+        "state": "unavailable", "source": "probe", "reason": "not writable",
     }
     monkeypatch.setattr(database_status.os, "access", real_access)
 
@@ -1087,11 +1119,11 @@ async def test_revoked_refresh_marker_flushes_after_recovery_and_clears(monkeypa
 
     conn._record_refresh_rejection(FAKE_SECRETS["refresh"], permanent_reason="account_deleted")
     assert conn._pending_refresh_rejection[:2] == (FAKE_SECRETS["refresh"], "account_deleted")
-    assert conn._flush_refresh_rejection() is False
+    assert await conn._flush_refresh_rejection() is False
 
     allow_db.set()
     await _async_until(lambda: not store.unavailable)
-    assert conn._flush_refresh_rejection() is True
+    assert await conn._flush_refresh_rejection() is True
     assert conn._pending_refresh_rejection is None
     assert store.get_revoked_refresh_fingerprint(
         platform="hermes", account_id="default"
@@ -1125,7 +1157,7 @@ async def test_persist_refresh_rejection_queues_pending_on_failure(monkeypatch, 
 
     fake_store.unavailable = False
     fake_store.mark_revoked_refresh_token = Mock(return_value=True)
-    assert conn._flush_refresh_rejection() is True
+    assert await conn._flush_refresh_rejection() is True
     assert conn._pending_refresh_rejection is None
     fake_store.mark_revoked_refresh_token.assert_called_once()
 
@@ -1172,6 +1204,36 @@ async def test_ready_without_database_reconnects_once_after_recovery(monkeypatch
     assert ws.closed is True
     assert conn._ready_without_database_ws is None
     assert "local_database_recovered" in caplog.text
+
+
+@pytest.mark.parametrize("raises", [False, True])
+async def test_failed_recheck_does_not_mark_a_later_drop_as_planned(monkeypatch, tmp_path, raises):
+    monkeypatch.setattr(connection, "ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS", 0.01)
+    fake_store = SimpleNamespace(unavailable=False)
+    monkeypatch.setattr(connection, "get_clawchat_store", lambda: fake_store)
+    monkeypatch.setattr(connection, "hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(connection, "hermes_root", lambda: tmp_path)
+    conn = ClawChatConnection(
+        ClawChatConfig(websocket_url="wss://example.invalid/ws"), on_message=AsyncMock(),
+    )
+    conn._ws = conn._ready_without_database_ws = _FakeWS({})
+    conn._state = ConnectionState.READY
+    checked = asyncio.Event()
+
+    async def unreadable(**_kwargs):
+        checked.set()
+        if raises:
+            raise RuntimeError("socket close failed")
+        return "unreadable"
+
+    monkeypatch.setattr(conn, "_recheck_activation_source", unreadable)
+    watch = asyncio.create_task(conn._watch_activation_credentials())
+    await asyncio.wait_for(checked.wait(), 2.0)
+    await asyncio.sleep(0)
+    assert conn._database_recovery_reconnect is False
+    assert conn._ready_without_database_ws is conn._ws
+    watch.cancel()
+    await asyncio.gather(watch, return_exceptions=True)
 
 
 async def test_recheck_activation_source_does_not_revoke_when_store_unavailable(monkeypatch, tmp_path):
