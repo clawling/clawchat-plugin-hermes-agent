@@ -28,6 +28,7 @@ from clawchat_gateway.api_client import (
     auth_refresh_with_retry,
     is_permanent_refresh_error,
     redact_refresh_message,
+    refresh_error_reason,
 )
 from clawchat_gateway.config import _jwt_exp, _jwt_iat
 
@@ -54,6 +55,7 @@ class RefreshOutcome:
     access_token: str = ""
     refresh_token: str = ""
     error: str | None = None
+    permanent_reason: str | None = None
 
 
 def proactive_margin_seconds(exp: int | float, iat: int | float | None) -> float:
@@ -117,8 +119,8 @@ BuildClient = Callable[[], ClawChatApiClient]
 PersistTokens = Callable[[str, str], Awaitable[bool]]
 # Clear creds in both stores, keep identity (§C.1). False discards a result for
 # credentials that no longer own the request; legacy None callbacks still work.
-PersistLogout = Callable[[str], Awaitable[bool | None]]
-PersistRejection = Callable[[str], Awaitable[bool | None]]
+PersistLogout = Callable[..., Awaitable[bool | None]]
+PersistRejection = Callable[..., Awaitable[bool | None]]
 
 
 class RefreshManager:
@@ -261,20 +263,27 @@ class RefreshManager:
                            exc.kind, exc.status, exc.code, message)
             if is_permanent_refresh_error(exc):
                 # §B / §C: adopted permanent → latch + auto-logout (keep identity).
+                permanent_reason = refresh_error_reason(exc)
+                # Passed only when recognized, so the generic path calls exactly as before.
+                extra = {"permanent_reason": permanent_reason} if permanent_reason else {}
                 try:
                     if self._persist_rejection is not None:
-                        if await self._persist_rejection(refresh_token) is False:
+                        if await self._persist_rejection(refresh_token, **extra) is False:
                             return RefreshOutcome(status="skipped", error="permanent refresh discarded")
                 except Exception:  # noqa: BLE001
                     logger.warning("clawchat revoked-refresh marker persistence failed")
                 try:
-                    if await self._persist_logout(message) is False:
+                    if await self._persist_logout(message, **extra) is False:
                         return RefreshOutcome(status="skipped", error="permanent refresh discarded")
                 except Exception:  # noqa: BLE001
                     logger.warning("clawchat logout persistence failed", exc_info=True)
                 self._rejected_credentials = (access_token, refresh_token)
                 self._logged_out = True
-                return RefreshOutcome(status="permanent", error=message)
+                return RefreshOutcome(
+                    status="permanent",
+                    error=message,
+                    permanent_reason=permanent_reason,
+                )
             # Retries were exhausted or stopped by the credential-source guard.
             return RefreshOutcome(status="transient", error=message)
 

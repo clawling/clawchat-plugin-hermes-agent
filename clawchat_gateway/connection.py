@@ -28,6 +28,7 @@ from clawchat_gateway import __version__
 from clawchat_gateway.api_client import (
     DIAGNOSTIC_REDACTION_FAILED,
     DIAGNOSTIC_WITHHELD,
+    REFRESH_REASON_ACCOUNT_DELETED,
     redact_display_text,
     redact_refresh_message,
     url_has_userinfo,
@@ -259,6 +260,24 @@ AUTO_LOGOUT_STATUS_MESSAGE = (
     f"the reconnect prompt from the ClawChat app, then follow {RECONNECT_GUIDE_URL}."
 )
 AUTO_LOGOUT_LAST_ERROR = "token expired — re-pair required"
+ACCOUNT_DELETED_STATUS_MESSAGE = (
+    "Your owner's ClawChat account has been deleted. Add this agent again with a new "
+    "connection code from another ClawChat account."
+)
+ACCOUNT_DELETED_LAST_ERROR = "owner account deleted — new connection code required"
+_UNSET_REFRESH_REASON = object()
+
+
+def auto_logout_status_message(permanent_reason: str | None = None) -> str:
+    if permanent_reason == REFRESH_REASON_ACCOUNT_DELETED:
+        return ACCOUNT_DELETED_STATUS_MESSAGE
+    return AUTO_LOGOUT_STATUS_MESSAGE
+
+
+def auto_logout_last_error(permanent_reason: str | None = None) -> str:
+    if permanent_reason == REFRESH_REASON_ACCOUNT_DELETED:
+        return ACCOUNT_DELETED_LAST_ERROR
+    return AUTO_LOGOUT_LAST_ERROR
 
 
 @dataclass
@@ -464,6 +483,7 @@ class ClawChatConnection:
         self._receipt_retry_requested = False
         self._stopping = False
         self._auth_failed = False
+        self._last_auth_error: str | None = None
         self._proactive_token: str | None = None
         self._proactive_jitter_offset = 0.0
         self._proactive_jitter = proactive_jitter or (
@@ -512,8 +532,10 @@ class ClawChatConnection:
         self._activation_source_suspended = False
         self._pending_permanent_credentials: tuple[str, str] | None = None
         self._pending_permanent_reason: str | None = None
+        self._pending_permanent_failure_reason: str | None = None
         self._rejected_activation_token: str | None = None
         self._rejected_refresh_fingerprint: str | None = None
+        self._rejected_refresh_reason: Any = _UNSET_REFRESH_REASON
         # Token refresh (token-refresh spec §A/§B/§C). The manager is built on the
         # supervisor's running loop in ``start`` so its asyncio primitives bind to
         # the right loop; ``_activated_at_ms`` feeds the exp fallback (§A.0).
@@ -526,6 +548,14 @@ class ClawChatConnection:
     @property
     def config(self) -> ClawChatConfig:
         return self._cfg
+
+    @property
+    def last_auth_error(self) -> str | None:
+        return self._last_auth_error
+
+    @property
+    def auth_logout_status_message(self) -> str:
+        return auto_logout_status_message(self._stored_refresh_rejection_reason())
 
     def rest_retry_with_current_token_allowed(self) -> bool:
         """Whether a REST retry may adopt credentials rotated by another caller.
@@ -582,6 +612,7 @@ class ClawChatConnection:
                 raise
         self._stopping = False
         self._auth_failed = False
+        self._last_auth_error = None
         self._instance_lock_enforced = not self._connect_device_id
         self._warn_if_device_id_volatile()
         if self._refresh_manager is None:
@@ -609,14 +640,22 @@ class ClawChatConnection:
         async def should_continue() -> bool:
             return await self._refresh_should_continue(refresh_config)
 
-        async def persist_rejection(refresh_token: str) -> bool:
+        async def persist_rejection(
+            refresh_token: str, *, permanent_reason: str | None = None,
+        ) -> bool:
             return await self._persist_refresh_rejection(
-                refresh_token, expected_credentials=refresh_config,
+                refresh_token,
+                expected_credentials=refresh_config,
+                permanent_reason=permanent_reason,
             )
 
-        async def persist_logout(reason: str) -> bool:
+        async def persist_logout(
+            reason: str, *, permanent_reason: str | None = None,
+        ) -> bool:
             return await self._persist_auth_logout(
-                reason, expected_credentials=refresh_config,
+                reason,
+                expected_credentials=refresh_config,
+                permanent_reason=permanent_reason,
             )
 
         return RefreshManager(
@@ -742,6 +781,7 @@ class ClawChatConnection:
     def _clear_pending_permanent(self) -> None:
         self._pending_permanent_credentials = None
         self._pending_permanent_reason = None
+        self._pending_permanent_failure_reason = None
 
     def _apply_activation_credentials(self, credentials: ActivationCredentials) -> None:
         self._clear_pending_permanent()
@@ -753,6 +793,7 @@ class ClawChatConnection:
         )
         self._using_activation_db_credentials = True
         self._auth_failed = False
+        self._last_auth_error = None
         self._rejected_activation_token = None
         self._clear_refresh_rejection()
         self._activated_at_ms = credentials.activated_at
@@ -792,6 +833,7 @@ class ClawChatConnection:
         expected_access_token: str | None = None,
         expected_refresh_token: str | None = None,
         permanent_failure_reason: str | None = None,
+        permanent_reason: str | None = None,
     ) -> Literal["ok", "changed", "revoked", "unreadable"]:
         if self._activation_source_suspended:
             include_bootstrap = True
@@ -825,6 +867,7 @@ class ClawChatConnection:
                             self._cfg.token, self._cfg.refresh_token,
                         )
                         self._pending_permanent_reason = permanent_failure_reason
+                        self._pending_permanent_failure_reason = permanent_reason
                     await self._suspend_activation_source()
             return "unreadable"
         self._credential_read_failures = 0
@@ -868,22 +911,30 @@ class ClawChatConnection:
                     fields=[("has_refresh_token", bool(credentials.refresh_token))],
                 )
             )
-            if (
-                credentials.access_token == self._rejected_activation_token
-                or not self._refresh_credentials_usable(credentials.refresh_token)
-            ):
-                await self._enter_auth_failed(reason="activation credentials rejected")
+            rejected_by_refresh = not self._refresh_credentials_usable(credentials.refresh_token)
+            if credentials.access_token == self._rejected_activation_token or rejected_by_refresh:
+                reason = (
+                    ACCOUNT_DELETED_LAST_ERROR
+                    if rejected_by_refresh
+                    and self._stored_refresh_rejection_reason() == REFRESH_REASON_ACCOUNT_DELETED
+                    else "activation credentials rejected"
+                )
+                await self._enter_auth_failed(reason=reason)
                 return "revoked"
             self._apply_activation_credentials(credentials)
             if self._ws is not None and not was_suspended:
                 await self._ws.close()
         elif was_suspended and adopt_changes:
             if not self._using_activation_db_credentials:
-                if (
-                    credentials.access_token == self._rejected_activation_token
-                    or not self._refresh_credentials_usable(credentials.refresh_token)
-                ):
-                    await self._enter_auth_failed(reason="activation credentials rejected")
+                rejected_by_refresh = not self._refresh_credentials_usable(credentials.refresh_token)
+                if credentials.access_token == self._rejected_activation_token or rejected_by_refresh:
+                    reason = (
+                        ACCOUNT_DELETED_LAST_ERROR
+                        if rejected_by_refresh
+                        and self._stored_refresh_rejection_reason() == REFRESH_REASON_ACCOUNT_DELETED
+                        else "activation credentials rejected"
+                    )
+                    await self._enter_auth_failed(reason=reason)
                     return "revoked"
                 self._apply_activation_credentials(credentials)
             else:
@@ -1175,22 +1226,27 @@ class ClawChatConnection:
     @_in_connection_context
     async def _persist_refresh_rejection(
         self, refresh_token: str, *, expected_credentials: ClawChatConfig | None = None,
+        permanent_reason: str | None = None,
     ) -> bool:
-        if not await self._permanent_refresh_is_current(expected_credentials):
+        if not await self._permanent_refresh_is_current(
+            expected_credentials, permanent_reason=permanent_reason,
+        ):
             return False
         if expected_credentials is not None and not self._using_activation_db_credentials:
             # Bootstrap ownership is only confirmed by logout, even if .env
             # was readable here. It can become unreadable between callbacks.
             return True
         if expected_credentials is not None:
-            self._record_refresh_rejection(refresh_token)
+            self._record_refresh_rejection(refresh_token, permanent_reason=permanent_reason)
             return True
         # Latch locally if the marker write fails. Persist before any clears.
         self._rejected_refresh_fingerprint = refresh_token_fingerprint(refresh_token)
+        self._rejected_refresh_reason = permanent_reason
         try:
             written = self._store is not None and await asyncio.to_thread(
                 self._store.mark_revoked_refresh_token,
                 platform="hermes", account_id=self._account_id, refresh_token=refresh_token,
+                reason=permanent_reason,
             )
             if not written:
                 logger.warning("clawchat revoked-refresh marker write returned false")
@@ -1198,11 +1254,15 @@ class ClawChatConnection:
             logger.warning("clawchat revoked-refresh marker write failed")
         return True
 
-    def _record_refresh_rejection(self, refresh_token: str) -> None:
+    def _record_refresh_rejection(
+        self, refresh_token: str, *, permanent_reason: str | None = None,
+    ) -> None:
         self._rejected_refresh_fingerprint = refresh_token_fingerprint(refresh_token)
+        self._rejected_refresh_reason = permanent_reason
         try:
             written = self._store is not None and self._store.mark_revoked_refresh_token(
                 platform="hermes", account_id=self._account_id, refresh_token=refresh_token,
+                reason=permanent_reason,
             )
             if not written:
                 logger.warning("clawchat revoked-refresh marker write returned false")
@@ -1224,8 +1284,12 @@ class ClawChatConnection:
 
     async def _permanent_refresh_is_current(
         self, expected: ClawChatConfig | None, *, completing_pending: bool = False,
-        reason: str = AUTO_LOGOUT_LAST_ERROR,
+        reason: str | None = None,
+        permanent_reason: str | None = None,
     ) -> bool:
+        resolved_reason = (
+            reason if reason is not None else auto_logout_last_error(permanent_reason)
+        )
         # A late rejection during supersession must not clear otherwise valid credentials.
         if self._install_is_blocked():
             return False
@@ -1248,7 +1312,9 @@ class ClawChatConnection:
             return False
         status = await self._recheck_activation_source(
             adopt_changes=False, include_bootstrap=True, expected_access_token=expected.token,
-            expected_refresh_token=expected.refresh_token, permanent_failure_reason=reason,
+            expected_refresh_token=expected.refresh_token,
+            permanent_failure_reason=resolved_reason,
+            permanent_reason=permanent_reason,
         )
         if (
             self._install_is_blocked()
@@ -1270,6 +1336,7 @@ class ClawChatConnection:
     async def _persist_auth_logout(
         self, reason: str, *, expected_credentials: ClawChatConfig | None = None,
         completing_pending: bool = False,
+        permanent_reason: str | None = None,
     ) -> bool:
         from clawchat_gateway.activate import (
             CredentialClearResult, _clear_persisted_env_credentials,
@@ -1277,7 +1344,8 @@ class ClawChatConnection:
         )
 
         if not await self._permanent_refresh_is_current(
-            expected_credentials, completing_pending=completing_pending, reason=reason,
+            expected_credentials, completing_pending=completing_pending,
+            reason=reason, permanent_reason=permanent_reason,
         ):
             return False
 
@@ -1297,7 +1365,10 @@ class ClawChatConnection:
                 if completing_pending and self._rejected_refresh_fingerprint != refresh_token_fingerprint(
                     expected_credentials.refresh_token,
                 ):
-                    self._record_refresh_rejection(expected_credentials.refresh_token)
+                    self._record_refresh_rejection(
+                        expected_credentials.refresh_token,
+                        permanent_reason=permanent_reason,
+                    )
                 env_cleared = _clear_persisted_env_credentials(
                     expected_access_token=expected_credentials.token,
                     expected_refresh_token=expected_credentials.refresh_token,
@@ -1310,7 +1381,10 @@ class ClawChatConnection:
                 # re-pair cannot be wiped by this stale logout.
                 env_matched, env_cleared = _match_and_clear_env_credentials(
                     expected_credentials.token, expected_credentials.refresh_token,
-                    on_match=lambda: self._record_refresh_rejection(expected_credentials.refresh_token),
+                    on_match=lambda: self._record_refresh_rejection(
+                        expected_credentials.refresh_token,
+                        permanent_reason=permanent_reason,
+                    ),
                 )
                 sqlite_cleared = False
                 try:
@@ -1331,7 +1405,10 @@ class ClawChatConnection:
                 if self._rejected_refresh_fingerprint != refresh_token_fingerprint(
                     expected_credentials.refresh_token,
                 ):
-                    self._record_refresh_rejection(expected_credentials.refresh_token)
+                    self._record_refresh_rejection(
+                        expected_credentials.refresh_token,
+                        permanent_reason=permanent_reason,
+                    )
             else:
                 result = clear_persisted_credentials(account_id=self._account_id)
             logger.log(
@@ -1349,6 +1426,7 @@ class ClawChatConnection:
                             expected_credentials.token, expected_credentials.refresh_token,
                         )
                         self._pending_permanent_reason = reason
+                        self._pending_permanent_failure_reason = permanent_reason
                         await self._suspend_activation_source()
                     return False
             else:
@@ -1358,7 +1436,7 @@ class ClawChatConnection:
         # Surface the user-visible notification (§C.1) in addition to logs.
         if self._on_auth_logout is not None:
             try:
-                await self._on_auth_logout(AUTO_LOGOUT_STATUS_MESSAGE)
+                await self._on_auth_logout(auto_logout_status_message(permanent_reason))
             except Exception:  # noqa: BLE001
                 logger.warning("clawchat auth-logout notification failed", exc_info=True)
         return True
@@ -1883,7 +1961,7 @@ class ClawChatConnection:
                     )
                 )
             if not self._refresh_credentials_usable(self._cfg.refresh_token):
-                await self._enter_auth_failed()
+                await self._enter_auth_failed(reason=self._stored_auto_logout_last_error())
             if not self._has_connect_credentials():
                 loaded = await self._wait_for_activation_credentials()
                 if not loaded:
@@ -2086,8 +2164,28 @@ class ClawChatConnection:
             return False
         return refresh_token_fingerprint(refresh_token) not in rejected
 
+    def _stored_refresh_rejection_reason(self) -> str | None:
+        if self._rejected_refresh_reason is not _UNSET_REFRESH_REASON:
+            reason = self._rejected_refresh_reason
+            return reason if reason == REFRESH_REASON_ACCOUNT_DELETED else None
+        if self._store is None:
+            return None
+        getter = getattr(self._store, "get_revoked_refresh_reason", None)
+        if getter is None:
+            return None
+        try:
+            reason = getter(platform="hermes", account_id=self._account_id)
+        except Exception:  # noqa: BLE001
+            logger.warning("clawchat revoked-refresh reason read failed; using default reason")
+            return None
+        return reason if reason == REFRESH_REASON_ACCOUNT_DELETED else None
+
+    def _stored_auto_logout_last_error(self) -> str:
+        return auto_logout_last_error(self._stored_refresh_rejection_reason())
+
     def _clear_refresh_rejection(self) -> None:
         if not self._refresh_rejection_fingerprints():
+            self._rejected_refresh_reason = _UNSET_REFRESH_REASON
             return
         if self._store is not None:
             try:
@@ -2098,9 +2196,13 @@ class ClawChatConnection:
             except Exception:  # noqa: BLE001
                 logger.warning("clawchat revoked-refresh marker clear failed")
         self._rejected_refresh_fingerprint = None
+        self._rejected_refresh_reason = _UNSET_REFRESH_REASON
 
-    async def _enter_auth_failed(self, *, reason: str = AUTO_LOGOUT_LAST_ERROR) -> None:
+    async def _enter_auth_failed(self, *, reason: str | None = None) -> None:
         """Revocation and permanent refresh paths wait for a fresh activation."""
+        resolved_reason = (
+            reason if reason is not None else self._stored_auto_logout_last_error()
+        )
         self._clear_pending_permanent()
         self._credential_generation += 1
         self._rejected_activation_token = self._cfg.token or self._rejected_activation_token
@@ -2110,8 +2212,9 @@ class ClawChatConnection:
         self._credential_read_failures = 0
         self._refresh_pending_reconnect = False
         self._auth_failed = True
+        self._last_auth_error = resolved_reason
         await self._set_state(ConnectionState.AUTH_FAILED)
-        self._finish_current_connection(ConnectionState.AUTH_FAILED.value, error=reason)
+        self._finish_current_connection(ConnectionState.AUTH_FAILED.value, error=resolved_reason)
         if self._hello_wait is not None and not self._hello_wait.done():
             self._hello_wait.set_result(False)
         if self._ws is not None:
@@ -2352,8 +2455,13 @@ class ClawChatConnection:
             return RefreshOutcome(status="skipped", error="installation superseded")
         manager = self._refresh_manager
         if not self._refresh_credentials_usable(self._cfg.refresh_token):
-            await self._enter_auth_failed()
-            return RefreshOutcome(status="permanent", error="unusable refresh credentials")
+            stored_reason = self._stored_refresh_rejection_reason()
+            await self._enter_auth_failed(reason=auto_logout_last_error(stored_reason))
+            return RefreshOutcome(
+                status="permanent",
+                error="unusable refresh credentials",
+                permanent_reason=stored_reason,
+            )
         if manager is None:
             return RefreshOutcome(status="skipped", error="no refresh manager")
         if self._auth_failed or not self._cfg.refresh_token:
@@ -2415,6 +2523,7 @@ class ClawChatConnection:
             )
             # §C.2: move the process onto the SQLite-credentials recovery path.
             self._using_activation_db_credentials = True
+            self._last_auth_error = None
             if outcome.access_token != self._rejected_activation_token:
                 self._rejected_activation_token = None
             self._refresh_pending_reconnect = not superseded
@@ -2440,7 +2549,7 @@ class ClawChatConnection:
         elif outcome.status == "permanent":
             # §C: refresh token permanently invalid → auto-logout. Drop creds and
             # latch the dead token so wait-for-activation does not re-load it.
-            await self._complete_permanent_logout()
+            await self._complete_permanent_logout(permanent_reason=outcome.permanent_reason)
         return outcome
 
     async def _finish_pending_permanent(self) -> bool:
@@ -2449,9 +2558,11 @@ class ClawChatConnection:
             return False
         expected = self._cfg
         generation = self._credential_generation
-        reason = self._pending_permanent_reason or AUTO_LOGOUT_LAST_ERROR
+        permanent_reason = self._pending_permanent_failure_reason
+        reason = self._pending_permanent_reason or auto_logout_last_error(permanent_reason)
         if not await self._persist_auth_logout(
             reason, expected_credentials=expected, completing_pending=True,
+            permanent_reason=permanent_reason,
         ):
             return False
         # Notification callbacks may adopt a new activation while we await.
@@ -2466,11 +2577,14 @@ class ClawChatConnection:
             # The suspended HTTP result was skipped by the manager. Complete
             # its adopted-permanent latch without issuing another HTTP request.
             self._refresh_manager.latch_adopted_permanent(*pair)
-        await self._complete_permanent_logout()
+        await self._complete_permanent_logout(permanent_reason=permanent_reason)
         return True
 
-    async def _complete_permanent_logout(self) -> None:
-        await self._enter_auth_failed()
+    async def _complete_permanent_logout(
+        self, *, permanent_reason: str | None = None,
+    ) -> None:
+        last_error = auto_logout_last_error(permanent_reason)
+        await self._enter_auth_failed(reason=last_error)
         logger.warning(
             format_ws_log(
                 event="auth_logout",
@@ -2479,7 +2593,7 @@ class ClawChatConnection:
                 reconnect_count=self._reconnect_count,
                 state=self._state.value,
                 action="re_pair_required",
-                fields=[("reason", AUTO_LOGOUT_LAST_ERROR)],
+                fields=[("reason", last_error)],
             )
         )
 
