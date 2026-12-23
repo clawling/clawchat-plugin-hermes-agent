@@ -120,8 +120,8 @@ def test_migration_upgrades_existing_database_and_is_idempotent(tmp_path, existi
     ClawChatStore(path).initialize()
     ClawChatStore(path).initialize()
     with sqlite3.connect(path) as conn:
-        assert conn.execute("SELECT version,name FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone() == (18, "history_positions")
-        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 18
+        assert conn.execute("SELECT version,name FROM schema_migrations ORDER BY version DESC LIMIT 1").fetchone() == (19, "revoked_refresh_reason")
+        assert conn.execute("SELECT count(*) FROM schema_migrations").fetchone()[0] == 19
         assert conn.execute("SELECT message_id FROM recalled_messages").fetchone()[0] == "existing"
         for table, primary in (("clawchat_history_state", ["account_id", "conv_key"]),
                                ("clawchat_held_inbound", ["account_id", "conv_key", "message_id"])):

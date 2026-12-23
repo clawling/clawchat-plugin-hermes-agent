@@ -10,6 +10,7 @@ import sqlite3
 import time
 from dataclasses import replace
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 from urllib.error import HTTPError
 
 import pytest
@@ -565,15 +566,29 @@ async def test_permanent_failure_closes_socket_and_waits_after_exactly_one_refre
     assert stores.get_revoked_refresh_fingerprint(platform="hermes", account_id="default")
 
 
-async def test_new_activation_is_adopted_marker_cleared_refresh_then_connect(stores, monkeypatch):
-    stores.mark_revoked_refresh_token(platform="hermes", account_id="default", refresh_token=REJECTED)
+@pytest.mark.parametrize("marker_reason", [None, "account_deleted"])
+async def test_new_activation_is_adopted_marker_cleared_refresh_then_connect(stores, monkeypatch, marker_reason):
+    stores.mark_revoked_refresh_token(
+        platform="hermes", account_id="default", refresh_token=REJECTED, reason=marker_reason,
+    )
     _seed(stores, _cfg(near=True))
     conn = _conn(monkeypatch, replace(_cfg(), token="", refresh_token=""))
+    expected_msg = (
+        connection.ACCOUNT_DELETED_STATUS_MESSAGE
+        if marker_reason == "account_deleted"
+        else connection.AUTO_LOGOUT_STATUS_MESSAGE
+    )
+    assert conn.auth_logout_status_message == expected_msg
     polls = []
 
     async def activate_on_poll(delay):
         polls.append(delay)
-        _seed(stores, _cfg(NEW_REFRESH, near=True))
+        replacement = _cfg(NEW_REFRESH, near=True)
+        if marker_reason == "account_deleted":
+            replacement = replace(
+                replacement, user_id="other-test-agent", owner_user_id="other-test-owner",
+            )
+        _seed(stores, replacement)
 
     monkeypatch.setattr(connection.asyncio, "sleep", activate_on_poll)
     rotated = _jwt()
@@ -592,8 +607,13 @@ async def test_new_activation_is_adopted_marker_cleared_refresh_then_connect(sto
     assert calls == [{"refresh_token": NEW_REFRESH}]
     assert len(connected) == 1 and connected[0].token == rotated
     assert connected[0].refresh_token == "rotated-test-refresh"
+    if marker_reason == "account_deleted":
+        assert connected[0].user_id == "other-test-agent"
+        assert connected[0].owner_user_id == "other-test-owner"
     assert not conn._auth_failed
+    assert conn.last_auth_error is None
     assert stores.get_revoked_refresh_fingerprint(platform="hermes", account_id="default") is None
+    assert stores.get_revoked_refresh_reason(platform="hermes", account_id="default") is None
     assert stores.get_activation_credentials(platform="hermes", account_id="default").access_token == rotated
 
 
@@ -777,3 +797,237 @@ def test_existing_database_migrates_without_losing_activation(tmp_path):
         assert db.execute("SELECT name FROM schema_migrations WHERE version = 12").fetchone() == ("revoked_refresh_tokens",)
         assert db.execute("SELECT user_id FROM activations").fetchone() == ("test-agent",)
     assert upgraded.get_revoked_refresh_fingerprint(platform="hermes", account_id="default") == hashlib.sha256(REJECTED.encode()).hexdigest()
+
+
+@pytest.mark.parametrize("status,http_error", [(200, False), (401, True), (401, False), (500, True)])
+async def test_refresh_10003_account_deleted_reason_parsing(stores, monkeypatch, status, http_error):
+    body = json.dumps({
+        "code": 10003,
+        "msg": "invalid refresh token",
+        "data": {"reason": "account_deleted"},
+    }).encode()
+    _http(monkeypatch, body, status=status, http_error=http_error)
+    client = ClawChatApiClient(base_url="https://example.invalid")
+    with pytest.raises(ClawChatApiError) as caught:
+        await client.auth_refresh(refresh_token=REJECTED, device_id="hermes-test-device")
+    assert api_client.is_permanent_refresh_error(caught.value) is True
+    assert caught.value.status == status
+    assert caught.value.code == 10003
+    assert caught.value.data == {"reason": "account_deleted"}
+    assert api_client.refresh_error_reason(caught.value) == "account_deleted"
+
+
+@pytest.mark.parametrize("payload", [
+    {"code": 10003, "msg": "invalid refresh token"},
+    {"code": 10003, "msg": "invalid refresh token", "data": {}},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": "other_reason"}},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": "ACCOUNT_DELETED"}},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": 123}},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": True}},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": None}},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": ["account_deleted"]}},
+    {"code": 10003, "msg": "invalid refresh token", "data": "account_deleted"},
+    {"code": 10003, "msg": "invalid refresh token", "data": ["account_deleted"]},
+    {"code": 10003, "msg": "invalid refresh token", "data": None},
+    {"code": 10003, "msg": "invalid refresh token", "data": 42},
+    {"code": 400, "msg": "bad request", "data": {"reason": "account_deleted"}},
+])
+async def test_refresh_reason_ignores_missing_abnormal_or_non_10003(stores, monkeypatch, payload):
+    _http(monkeypatch, json.dumps(payload).encode(), status=200, http_error=False)
+    client = ClawChatApiClient(base_url="https://example.invalid")
+    with pytest.raises(ClawChatApiError) as caught:
+        await client.auth_refresh(refresh_token=REJECTED, device_id="hermes-test-device")
+    assert api_client.is_permanent_refresh_error(caught.value) is True
+    assert caught.value.data is None
+    assert api_client.refresh_error_reason(caught.value) is None
+    # Non-10003 error carrying data.reason directly still returns None.
+    assert api_client.refresh_error_reason(
+        ClawChatApiError("validation", "bad", status=200, code=400, data={"reason": "account_deleted"}),
+    ) is None
+
+
+@pytest.mark.parametrize("status,http_error", [(200, False), (401, True)])
+async def test_account_deleted_logout_emits_new_message_and_last_error(
+    stores, monkeypatch, caplog, status, http_error,
+):
+    cfg = _cfg()
+    _seed(stores, cfg)
+    body = json.dumps({
+        "code": 10003,
+        "msg": "invalid refresh token",
+        "data": {"reason": "account_deleted"},
+    }).encode()
+    _http(monkeypatch, body, status=status, http_error=http_error)
+    conn = _conn(monkeypatch, cfg)
+    assert conn._load_startup_activation_credentials()
+    conn._state = ConnectionState.READY
+    socket = conn._ws = _Socket()
+    conn._connection_row_id = stores.start_connection(
+        platform="hermes", account_id="default", attempt=1, reconnect_count=0,
+    )
+    logout = conn._on_auth_logout = AsyncMock()
+    with caplog.at_level("WARNING", logger="clawchat_gateway.connection"):
+        outcome = await conn.reactive_refresh()
+    assert outcome.status == "permanent"
+    assert outcome.permanent_reason == "account_deleted"
+    assert socket.closes >= 1
+    assert conn._state == ConnectionState.AUTH_FAILED and conn._auth_failed
+    assert not conn.config.token and not conn.config.refresh_token
+    logout.assert_awaited_once_with(connection.ACCOUNT_DELETED_STATUS_MESSAGE)
+    assert "reconnect prompt" not in logout.call_args.args[0].lower()
+    assert "reconnect.md" not in logout.call_args.args[0]
+    assert conn.last_auth_error == connection.ACCOUNT_DELETED_LAST_ERROR
+    assert conn.auth_logout_status_message == connection.ACCOUNT_DELETED_STATUS_MESSAGE
+    assert connection.ACCOUNT_DELETED_LAST_ERROR in caplog.text
+    assert connection.AUTO_LOGOUT_LAST_ERROR not in caplog.text
+    assert REJECTED not in caplog.text
+    assert stores.get_revoked_refresh_reason(platform="hermes", account_id="default") == "account_deleted"
+    with sqlite3.connect(stores.db_path) as db:
+        assert db.execute("SELECT error FROM connections").fetchone() == (connection.ACCOUNT_DELETED_LAST_ERROR,)
+
+
+@pytest.mark.parametrize("payload", [
+    {"code": 10003, "msg": "invalid refresh token"},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": "other"}},
+    {"code": 10003, "msg": "invalid refresh token", "data": {"reason": 123}},
+    {"code": 10003, "msg": "invalid refresh token", "data": "account_deleted"},
+    {"code": 10003, "msg": "invalid refresh token", "data": ["account_deleted"]},
+    {"code": 10003, "msg": "invalid refresh token", "data": None},
+    {"code": 10003, "msg": "invalid refresh token", "data": 42},
+    {"code": 400, "msg": "bad request", "data": {"reason": "account_deleted"}},
+])
+async def test_absent_or_abnormal_reason_keeps_existing_logout_strings(stores, monkeypatch, payload):
+    cfg = _cfg()
+    _seed(stores, cfg)
+    _http(monkeypatch, json.dumps(payload).encode(), status=200, http_error=False)
+    conn = _conn(monkeypatch, cfg)
+    assert conn._load_startup_activation_credentials()
+    conn._state = ConnectionState.READY
+    conn._ws = _Socket()
+    logout = conn._on_auth_logout = AsyncMock()
+    outcome = await conn.reactive_refresh()
+    assert outcome.status == "permanent"
+    assert outcome.permanent_reason is None
+    logout.assert_awaited_once_with(connection.AUTO_LOGOUT_STATUS_MESSAGE)
+    assert conn.last_auth_error == connection.AUTO_LOGOUT_LAST_ERROR
+    assert conn.auth_logout_status_message == connection.AUTO_LOGOUT_STATUS_MESSAGE
+    assert stores.get_revoked_refresh_reason(platform="hermes", account_id="default") is None
+
+
+async def test_account_deleted_survives_in_process_reentry_restart_and_generic_overwrite(
+    stores, tmp_path, monkeypatch, caplog,
+):
+    cfg = _cfg(near=True)
+    _seed(stores, cfg)
+    body = json.dumps({
+        "code": 10003,
+        "msg": "invalid refresh token",
+        "data": {"reason": "account_deleted"},
+    }).encode()
+    _http(monkeypatch, body, status=401, http_error=True)
+    conn = _conn(monkeypatch, cfg)
+    logout = conn._on_auth_logout = AsyncMock()
+    with caplog.at_level("INFO", logger="clawchat_gateway.connection"):
+        await _stop_at_poll(monkeypatch, conn)
+    logout.assert_awaited_once_with(connection.ACCOUNT_DELETED_STATUS_MESSAGE)
+    assert conn.last_auth_error == connection.ACCOUNT_DELETED_LAST_ERROR
+    assert conn.auth_logout_status_message == connection.ACCOUNT_DELETED_STATUS_MESSAGE
+    assert connection.ACCOUNT_DELETED_LAST_ERROR in caplog.text
+    assert connection.AUTO_LOGOUT_LAST_ERROR not in caplog.text
+    # In-process re-entry through _attempt_refresh unusable-credentials guard keeps the stored reason.
+    reentry = await conn.reactive_refresh()
+    assert reentry.status == "permanent" and reentry.permanent_reason == "account_deleted"
+    assert conn.last_auth_error == connection.ACCOUNT_DELETED_LAST_ERROR
+    assert conn.auth_logout_status_message == connection.ACCOUNT_DELETED_STATUS_MESSAGE
+
+    # Process restart: fresh store and connection read the persisted reason.
+    caplog.clear()
+    reopened = ClawChatStore(stores.db_path)
+    monkeypatch.setattr(connection, "get_clawchat_store", lambda: reopened)
+    monkeypatch.setattr(storage, "get_clawchat_store", lambda: reopened)
+    restarted = _conn(monkeypatch, replace(cfg, token="", refresh_token=""))
+    with caplog.at_level("INFO", logger="clawchat_gateway.connection"):
+        await _stop_at_poll(monkeypatch, restarted)
+    assert restarted.last_auth_error == connection.ACCOUNT_DELETED_LAST_ERROR
+    assert restarted.auth_logout_status_message == connection.ACCOUNT_DELETED_STATUS_MESSAGE
+
+    # A later generic rejection overwrites the stored reason with NULL.
+    assert reopened.mark_revoked_refresh_token(
+        platform="hermes", account_id="default", refresh_token=NEW_REFRESH,
+    )
+    assert reopened.get_revoked_refresh_reason(platform="hermes", account_id="default") is None
+    caplog.clear()
+    generic_restarted = _conn(monkeypatch, replace(cfg, token="", refresh_token=""))
+    with caplog.at_level("INFO", logger="clawchat_gateway.connection"):
+        await _stop_at_poll(monkeypatch, generic_restarted)
+    assert generic_restarted.last_auth_error == connection.AUTO_LOGOUT_LAST_ERROR
+    assert generic_restarted.auth_logout_status_message == connection.AUTO_LOGOUT_STATUS_MESSAGE
+
+
+async def test_pending_permanent_account_deleted_preserves_reason_on_recovery(stores, monkeypatch):
+    cfg = _cfg()
+    conn = _conn(monkeypatch, cfg)
+    conn._state = ConnectionState.READY
+    conn._ws = _Socket()
+    logout = conn._on_auth_logout = AsyncMock()
+    env_path = stores.db_path.parent / ".env"
+    env_path.mkdir()
+    body = json.dumps({
+        "code": 10003,
+        "msg": "invalid refresh token",
+        "data": {"reason": "account_deleted"},
+    }).encode()
+    _http(monkeypatch, body, status=401, http_error=True)
+    assert (await conn.reactive_refresh()).status == "skipped"
+    assert conn._state == ConnectionState.SUSPENDED
+    assert conn._pending_permanent_failure_reason == "account_deleted"
+    logout.assert_not_called()
+
+    env_path.rmdir()
+    env_path.write_text(f"CLAWCHAT_TOKEN={cfg.token}\nCLAWCHAT_REFRESH_TOKEN={cfg.refresh_token}\n")
+    assert await conn._recheck_activation_source() == "revoked"
+    logout.assert_awaited_once_with(connection.ACCOUNT_DELETED_STATUS_MESSAGE)
+    assert conn.last_auth_error == connection.ACCOUNT_DELETED_LAST_ERROR
+    assert conn.auth_logout_status_message == connection.ACCOUNT_DELETED_STATUS_MESSAGE
+    assert stores.get_revoked_refresh_reason(platform="hermes", account_id="default") == "account_deleted"
+
+
+def test_migration_19_upgrades_old_revoked_refresh_table(tmp_path):
+    path = tmp_path / "before-revoked-reason.sqlite"
+    old_fingerprint = hashlib.sha256(REJECTED.encode()).hexdigest()
+    with sqlite3.connect(path) as db:
+        for version, name, sql in storage.MIGRATIONS[:18]:
+            db.executescript(sql)
+            db.execute("INSERT INTO schema_migrations VALUES (?, ?, ?)", (version, name, NOW * 1000))
+        db.execute(
+            "INSERT INTO revoked_refresh_tokens (platform, account_id, fingerprint, rejected_at) "
+            "VALUES (?, ?, ?, ?)",
+            ("hermes", "default", old_fingerprint, NOW * 1000),
+        )
+        cols_before = [row[1] for row in db.execute("PRAGMA table_info(revoked_refresh_tokens)")]
+        assert "reason" not in cols_before
+
+    upgraded = ClawChatStore(path)
+    upgraded.initialize()
+    upgraded.initialize()
+    with sqlite3.connect(path) as db:
+        assert db.execute("SELECT name FROM schema_migrations WHERE version = 19").fetchone() == (
+            "revoked_refresh_reason",
+        )
+        cols_after = [row[1] for row in db.execute("PRAGMA table_info(revoked_refresh_tokens)")]
+        assert "reason" in cols_after
+    assert upgraded.get_revoked_refresh_fingerprint(platform="hermes", account_id="default") == old_fingerprint
+    assert upgraded.get_revoked_refresh_reason(platform="hermes", account_id="default") is None
+
+    assert upgraded.mark_revoked_refresh_token(
+        platform="hermes", account_id="default", refresh_token=REJECTED, reason="account_deleted",
+    )
+    assert upgraded.get_revoked_refresh_reason(platform="hermes", account_id="default") == "account_deleted"
+
+    assert upgraded.mark_revoked_refresh_token(
+        platform="hermes", account_id="default", refresh_token=NEW_REFRESH,
+    )
+    assert upgraded.get_revoked_refresh_reason(platform="hermes", account_id="default") is None
+    assert upgraded.clear_revoked_refresh_token(platform="hermes", account_id="default")
+    assert upgraded.get_revoked_refresh_fingerprint(platform="hermes", account_id="default") is None
+    assert upgraded.get_revoked_refresh_reason(platform="hermes", account_id="default") is None
