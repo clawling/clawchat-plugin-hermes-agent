@@ -99,6 +99,35 @@ async def test_rejected_without_refresh_still_stops(conn, code, caplog):
     check_skip(caplog, code, "hello_fail")
 
 
+@pytest.mark.parametrize("code", ["no_manager", "no_refresh_token"])
+async def test_near_expiry_generic_rejection_reports_skip(conn, code, monkeypatch, caplog):
+    monkeypatch.setattr(connection, "is_token_near_expiry", lambda *a, **kw: True)
+    if code == "no_manager":
+        conn._refresh_manager = None
+    else:
+        conn._cfg = replace(conn.config, refresh_token="")
+    await conn._maybe_finish_handshake({"event": "hello-fail", "payload": {"reason": "other"}})
+    assert not conn._stopping
+    check_skip(caplog, code, "hello_fail")
+
+
+@pytest.mark.parametrize("due", [True, False])
+@pytest.mark.parametrize("code", ["source_suspended", "no_manager", "no_refresh_token"])
+async def test_proactive_skip_is_reported_only_when_due(conn, code, due, monkeypatch, caplog):
+    monkeypatch.setattr(connection, "is_token_near_expiry", lambda *a, **kw: due)
+    if code == "source_suspended":
+        conn._activation_source_suspended = True
+    elif code == "no_manager":
+        conn._refresh_manager = None
+    else:
+        conn._cfg = replace(conn.config, refresh_token="")
+    await conn._maybe_proactive_refresh()
+    if due:
+        check_skip(caplog, code, "proactive")
+    else:
+        assert not records(caplog, "refresh_skipped")
+
+
 @pytest.mark.parametrize("trigger", ["startup", "activation", "proactive", "hello_fail", "rest"])
 async def test_min_interval_reports_caller(conn, trigger, monkeypatch, caplog):
     monkeypatch.setattr(conn, "_wait_for_instance_locks", AsyncMock(return_value=True))

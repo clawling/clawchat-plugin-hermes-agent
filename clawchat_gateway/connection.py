@@ -2914,13 +2914,17 @@ class ClawChatConnection:
 
     async def _maybe_proactive_refresh(self) -> None:
         """§A.1: when the live token nears expiry, refresh + reconnect."""
-        if self._activation_source_suspended or self._refresh_manager is None or not self._cfg.refresh_token:
-            return
         if self._proactive_token != self._cfg.token:
             self._proactive_jitter_offset = self._proactive_jitter()
             self._proactive_token = self._cfg.token
         if not is_token_near_expiry(self._cfg.token, self._activated_at_ms,
                                     jitter=self._proactive_jitter_offset):
+            return
+        if self._activation_source_suspended or self._refresh_manager is None or not self._cfg.refresh_token:
+            # Report only once a refresh is due; having no refresh token is otherwise valid.
+            code = ("source_suspended" if self._activation_source_suspended
+                    else "no_manager" if self._refresh_manager is None else "no_refresh_token")
+            self._log_diagnostic("refresh_skipped", code=code, trigger="proactive")
             return
         await self._attempt_refresh(close_ws_on_success=True)
 
@@ -4137,7 +4141,7 @@ class ClawChatConnection:
                     return
                 # Permanent handling is shared with startup, proactive and REST paths.
                 return
-            if token_rejected:
+            if token_rejected or near_expiry:
                 code = "no_manager" if self._refresh_manager is None else "no_refresh_token"
                 self._log_diagnostic("refresh_skipped", code=code, trigger="hello_fail")
             if not token_rejected:
