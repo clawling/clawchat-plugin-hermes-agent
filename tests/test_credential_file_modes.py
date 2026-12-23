@@ -41,7 +41,8 @@ def test_chmod_failure_warns_once_and_storage_works(tmp_path, monkeypatch, caplo
     assert store._initialized and not store._disabled
     warnings = [r for r in caplog.records if 'chmod failed' in r.message]
     assert len(warnings) == 1 and warnings[0].levelname == 'WARNING'
-    assert str(store.db_path.parent) in warnings[0].message
+    assert "data directory" in warnings[0].message
+    assert str(tmp_path) not in warnings[0].message
     assert store._write('test', lambda conn: conn.execute('SELECT 1').fetchone()) == (1,)
 
 

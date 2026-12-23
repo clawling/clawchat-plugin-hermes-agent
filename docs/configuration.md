@@ -611,6 +611,16 @@ exporting them yourself has no effect.
 
 Plugin SQLite lives under `$HERMES_HOME/clawchat/`: `clawchat.sqlite` for the default profile, `clawchat-<profile>.sqlite` for named profiles. See [Upgrade notes](#upgrade-notes) for relocation.
 
+### Local database recovery
+
+When SQLite initialization fails, the store marks itself unavailable and retries in a background daemon thread with exponential backoff (starting at 1 s, doubling up to 60 s) until initialization succeeds. The plugin never deletes, renames, or recreates a corrupted database file; a legacy file without a valid SQLite header is left in place instead of being relocated. Damage beyond the header is detected after relocation, which moves the file without changing its contents. While unavailable, `hermes clawchat status` reports `local_database.state: "unavailable"` with a short reason and stderr notice; once the underlying issue is resolved, the running gateway recovers automatically without requiring a restart.
+
+If the database stays unavailable, check:
+
+- **Permissions and ownership:** the data directory and SQLite files (`.sqlite`, `-wal`, `-shm`) must be readable and writable by the user running the gateway.
+- **Disk space and mount state:** verify the filesystem is not full or mounted read-only.
+- **File integrity:** if the reason indicates corruption (`SQLITE_CORRUPT` / `SQLITE_NOTADB`), back up and inspect or repair the SQLite file manually before restarting.
+
 ## Memory
 
 `memory_root` is derived from `HERMES_HOME` (or
