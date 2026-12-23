@@ -525,6 +525,57 @@ async def test_legacy_ready_reconnects_with_recovered_activation_without_retry_b
         await asyncio.wait_for(conn.stop(), timeout=3.0)
 
 
+@pytest.mark.parametrize("reliable", [False, True])
+async def test_deleting_a_recovered_activation_identical_to_env_ends_the_session(monkeypatch, tmp_path, reliable):
+    _fast_retry(monkeypatch)
+    monkeypatch.setattr(connection, "ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS", 0.01)
+    db_path = tmp_path / "clawchat" / "clawchat.sqlite"
+    key = {"platform": "hermes", "account_id": "default"}
+    ClawChatStore(db_path).upsert_activation(
+        **key, user_id="usr_test_agent", owner_user_id="usr_test_owner", conversation_id="cnv_owner",
+        access_token=FAKE_SECRETS["access"], refresh_token=None,
+    )
+    real_connect = sqlite3.connect
+    allow_db = threading.Event()
+
+    def gated_connect(path, *args, **kwargs):
+        if not allow_db.is_set():
+            raise _make_sqlite_error("closed", "SQLITE_CANTOPEN")
+        return real_connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(storage.sqlite3, "connect", gated_connect)
+    store = ClawChatStore(db_path)
+    monkeypatch.setattr(connection, "get_clawchat_store", lambda: store)
+    monkeypatch.setattr(connection, "hermes_home", lambda: tmp_path)
+    monkeypatch.setattr(connection, "hermes_root", lambda: tmp_path)
+    monkeypatch.setattr(connection, "get_device_id", lambda: "test-device")
+    sockets: list[_FakeWS] = []
+
+    async def open_socket(*_args, **_kwargs):
+        sockets.append(_FakeWS(GRANT if reliable else {}))
+        return sockets[-1]
+
+    monkeypatch.setattr(connection, "_ws_connect", open_socket)
+    conn = ClawChatConnection(ClawChatConfig(
+        websocket_url="wss://example.invalid/ws", token=FAKE_SECRETS["access"], refresh_token="",
+        user_id="usr_test_agent", owner_user_id="usr_test_owner", reliable_delivery_v2=reliable,
+        reconnect_initial_delay_ms=10, reconnect_max_delay_ms=20,
+    ), on_message=AsyncMock())
+    try:
+        await conn.start()
+        await _async_until(lambda: sockets)
+        allow_db.set()
+        await _async_until(lambda: not store.unavailable and len(sockets) >= 2 and conn.is_ready)
+        await asyncio.sleep(0.1)
+        assert conn.is_ready
+        assert store.clear_activation_credentials(**key) is True
+        await _async_until(lambda: conn._state == ConnectionState.AUTH_FAILED)
+        assert sockets[-1].closed
+        assert conn.config.token == ""
+    finally:
+        await asyncio.wait_for(conn.stop(), timeout=3.0)
+
+
 async def test_recovery_reconnect_does_not_exhaust_zero_retries(monkeypatch, tmp_path):
     monkeypatch.setattr(connection, "ACTIVATION_CREDENTIAL_POLL_INTERVAL_SECONDS", 0.01)
     fake_store = SimpleNamespace(

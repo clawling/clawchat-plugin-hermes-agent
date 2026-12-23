@@ -261,7 +261,8 @@ specific reason. Import aliases are outside the static scanner's coverage.
   writes or deletes `<db-filename>.status.json` via `atomic_file.atomic_write_text`
   under its own `_status_lock` (never while holding `_lock`, always re-reading
   current state under `_status_lock`). CLI and standalone processes never write
-  or delete the sidecar status file.
+  or delete the sidecar status file. On a filesystem without file locks several
+  gateways can run for one profile, and the record then reflects the last writer.
 
 Credential exit tests use `assert_no_secrets` from `tests/conftest.py` to check
 caller results, exceptions, logs and report payloads against obvious fake values.

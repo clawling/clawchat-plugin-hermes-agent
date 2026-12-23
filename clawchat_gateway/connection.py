@@ -544,6 +544,7 @@ class ClawChatConnection:
         self._ready_without_database_ws: Any = None
         self._database_recovery_reconnect = False
         self._database_blocked_ready = False
+        self._startup_activation_unread = False
         # Token refresh (token-refresh spec §A/§B/§C). The manager is built on the
         # supervisor's running loop in ``start`` so its asyncio primitives bind to
         # the right loop; ``_activated_at_ms`` feeds the exp fallback (§A.0).
@@ -933,6 +934,16 @@ class ClawChatConnection:
                 or credentials.owner_user_id != self._cfg.owner_user_id
             )
         was_suspended = self._activation_source_suspended
+        if (
+            self._startup_activation_unread and adopt_changes and expected_access_token is None
+            and not changed and not was_suspended
+            and self._refresh_credentials_usable(credentials.refresh_token)
+        ):
+            # Startup could not read this row and used an identical env pair.
+            # Track the row from now on, so that deleting it ends this session.
+            self._startup_activation_unread = False
+            self._using_activation_db_credentials = True
+            self._activated_at_ms = credentials.activated_at
         if was_suspended and adopt_changes and self._pending_permanent_credentials is not None:
             pair = (credentials.access_token, credentials.refresh_token or "")
             if pair == self._pending_permanent_credentials:
@@ -2355,6 +2366,7 @@ class ClawChatConnection:
         """
         if self._store is None:
             return False
+        self._startup_activation_unread = self._store_is_unavailable(self._store)
         try:
             credentials = self._store.get_activation_credentials(
                 platform="hermes",
@@ -2366,6 +2378,7 @@ class ClawChatConnection:
         self._credential_read_failures = 0
         if credentials is None:
             return False
+        self._startup_activation_unread = False
         if (
             credentials.access_token == self._rejected_activation_token
             or not self._refresh_credentials_usable(credentials.refresh_token)
