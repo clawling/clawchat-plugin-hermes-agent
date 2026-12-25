@@ -382,6 +382,7 @@ tests/fixtures/*
 !tests/test_message_error_retryable.py
 # Refresh and credential watcher diagnostics stay bounded and credential-free.
 !tests/test_refresh_diagnostics.py
+!tests/test_refresh_proxy_change.py
 !tests/test_refresh_revoked.py
 !tests/test_reply_quote_mode.py
 !tests/test_reply_to_agents.py

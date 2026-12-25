@@ -19,9 +19,10 @@ from pathlib import Path
 from collections.abc import Sequence
 from dataclasses import dataclass
 from urllib.parse import unquote, urljoin, urlparse, urlunparse
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from clawchat_gateway.config import DEFAULT_MEDIA_PROXY_MODE
+from clawchat_gateway.http_open import urlopen
 from clawchat_gateway.local_paths import (
     _public_address, is_denied_hermes_path, local_attachment_allowed,
     legacy_attachment_allowed, remote_media_allowed,
