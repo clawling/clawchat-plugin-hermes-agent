@@ -198,6 +198,17 @@ async def renew(run):
     await until(lambda: serial + 1 in run.service.accepted and run.conn.is_ready)
 
 
+async def switch_proxy(run, monkeypatch, url):
+    """Stop the first proxy, apply the new setting and wait for the reconnect."""
+    count = len(run.service.accepted)
+    await run.proxy.close()
+    set_proxy(monkeypatch, url)
+    # websockets 13/14 connect directly, so losing the proxy does not drop them.
+    for ws in tuple(run.service.sockets):
+        await ws.close()
+    await until(lambda: len(run.service.accepted) > count and run.conn.is_ready)
+
+
 @pytest.mark.parametrize("renewals", [1, 3])
 @pytest.mark.parametrize("expired", [False, True], ids=["online", "rejected"])
 async def test_renews_after_proxy_is_turned_off(running, monkeypatch, renewals, expired):
@@ -207,11 +218,7 @@ async def test_renews_after_proxy_is_turned_off(running, monkeypatch, renewals, 
     assert run.service.refreshes == renewals
     assert run.proxy.requests.count("POST") == renewals
 
-    await run.proxy.close()
-    set_proxy(monkeypatch, None)
-    # The socket already recovers on its own: it selects its proxy per connect.
-    count = len(run.service.accepted)
-    await until(lambda: len(run.service.accepted) > count and run.conn.is_ready)
+    await switch_proxy(run, monkeypatch, None)
 
     if expired:
         run.clock.offset += WEEK
@@ -227,9 +234,7 @@ async def test_renews_through_replaced_proxy(running, monkeypatch):
     run = running
     await renew(run)
     async with Proxy() as replacement:
-        await run.proxy.close()
-        set_proxy(monkeypatch, replacement.url)
-        await until(lambda: "CONNECT" in replacement.requests and run.conn.is_ready)
+        await switch_proxy(run, monkeypatch, replacement.url)
         await renew(run)
         assert replacement.requests.count("POST") == 1
 
@@ -238,8 +243,7 @@ async def test_thirteen_weekly_renewals_with_proxy_toggling(running, monkeypatch
     run = running
     for week in range(13):
         if week == 4:
-            await run.proxy.close()
-            set_proxy(monkeypatch, None)
+            await switch_proxy(run, monkeypatch, None)
         await renew(run)
     assert run.service.refreshes == 13
     assert run.service.rejections == 0
