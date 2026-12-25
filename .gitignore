@@ -343,6 +343,8 @@ tests/fixtures/*
 !tests/test_home_isolation.py
 !tests/test_tool_grants.py
 !tests/test_tool_grants_storage.py
+# Saved host approvals stay in force after a restart (approval module loads unscoped).
+!tests/test_host_approval_preload.py
 # Owner batch provenance, queued follow-ups and grant subject boundaries.
 !tests/test_owner_turn_downgrade.py
 !tests/test_turn_grants.py

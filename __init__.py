@@ -875,6 +875,38 @@ def _register_session_usage_hook(ctx) -> None:
         )
 
 
+def _load_host_approval_unscoped() -> None:
+    """Import the host's approval module outside the plugin loader's home scope.
+
+    The module reads the saved ``command_allowlist`` once, at import, into the
+    set of whichever home is active. Hermes loads plugins with a home override
+    active, but its own turns run without one and read the unscoped set. If this
+    plugin causes the first import (its guard imports ``model_tools``), that set
+    stays empty and every "always" approval is asked again after a restart.
+    Without the override the import reads the launch profile's own list, which
+    is what that set is for; a routed profile still loads its own list.
+    """
+    if "tools.approval" in sys.modules:
+        return
+    try:
+        import hermes_constants
+
+        if hermes_constants.get_hermes_home_override() is None:
+            return
+        token = hermes_constants.set_hermes_home_override(None)
+    except (ImportError, AttributeError):  # hosts without per-context homes
+        return
+    try:
+        import tools.approval  # noqa: F401
+    except Exception as exc:  # noqa: BLE001 - the host still asks for each approval
+        logger.warning(
+            "ClawChat host approval preload skipped: %s: %s",
+            type(exc).__name__, redact_display_text(exc),
+        )
+    finally:
+        hermes_constants.reset_hermes_home_override(token)
+
+
 def _register_host_tools_guard(ctx) -> None:
     """Register host tool checks and the optional pre_llm_call turn binding."""
     try:
@@ -902,6 +934,7 @@ def _start_liveware_cli_download() -> None:
 
 
 def register(ctx) -> None:
+    _load_host_approval_unscoped()
     from clawchat_gateway import history_maintenance
     try:
         history_maintenance.configure(ctx.llm)
