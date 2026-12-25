@@ -257,6 +257,10 @@ the request-pair ownership checks in §H.3 / §H.6.
   on the server's configured window and replay budget. This applies to the
   proactive path too: Hermes retries within the same refresh call instead of
   waiting for another watcher poll.
+- **Proxy selection:** each attempt reads the system proxy settings again, as each
+  WebSocket connect does with websockets 15. Turning a proxy off or replacing it
+  takes effect on the next attempt without a restart. ClawChat API calls and media
+  uploads use the same opener (`http_open.py`).
 - **Transient→permanent escalation:** a network failure *after* the server committed the
   rotation but before the response is indistinguishable from transient. The next retry inside
   the grace window may get `code:0` if grace is enabled and the token age,

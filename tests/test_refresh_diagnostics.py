@@ -236,7 +236,6 @@ async def test_worker_logs_before_request_and_reports_reason(conn, monkeypatch, 
     monkeypatch.setattr(connection, "_ws_connect_impl", connect)
     monkeypatch.setattr(websockets.uri, "get_proxy", lambda uri: proxy_url if bypass else None, raising=False)
     proxies = {"https": proxy_url, "no": "api.example.invalid:8443" if bypass else ""}
-    monkeypatch.setattr(urllib.request, "_opener", None)
     monkeypatch.setattr(urllib.request, "getproxies", lambda: proxies)
     monkeypatch.setattr(urllib.request, "proxy_bypass",
                         lambda host: urllib.request.proxy_bypass_environment(host, proxies))
@@ -256,11 +255,15 @@ async def test_worker_logs_before_request_and_reports_reason(conn, monkeypatch, 
     assert "type=ConnectionRefusedError " in failed.message
 
 
-def test_cached_proxy_handler_and_live_bypass(monkeypatch):
+def test_proxy_diagnostic_follows_current_settings(monkeypatch):
+    # An opener cached by other code in the process does not route our requests.
     handler = urllib.request.ProxyHandler({"https": "http://proxy.example.invalid"})
     monkeypatch.setattr(urllib.request, "_opener", urllib.request.build_opener(handler))
-    monkeypatch.setattr(urllib.request, "getproxies", lambda: {})
+    proxies = {}
+    monkeypatch.setattr(urllib.request, "getproxies", lambda: proxies)
     monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: False)
+    assert connection._refresh_proxy(BASE) == "no"
+    proxies["https"] = "http://proxy.example.invalid"
     assert connection._refresh_proxy(BASE) == "yes"
     monkeypatch.setattr(urllib.request, "proxy_bypass", lambda host: True)
     assert connection._refresh_proxy(BASE) == "no"
@@ -269,7 +272,6 @@ def test_cached_proxy_handler_and_live_bypass(monkeypatch):
 async def test_failed_proxy_checks_do_not_block_worker_and_failures_are_counted(conn, caplog, monkeypatch):
     now = [0.0]
     conn._diagnostic_limiter = connection._DiagnosticLimiter(lambda: now[0])
-    monkeypatch.setattr(urllib.request, "_opener", None)
     monkeypatch.setattr(urllib.request, "getproxies", Mock(side_effect=ValueError(MESSAGE)))
     monkeypatch.setattr(connection, "_ws_connect_impl", None)
     monkeypatch.setattr(api, "urlopen", Mock(side_effect=TimeoutError(MESSAGE)))

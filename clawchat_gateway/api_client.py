@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from clawchat_gateway import __version__
 from clawchat_gateway.device_id import get_device_id
@@ -25,6 +25,7 @@ from clawchat_gateway.group_settings import (
     GroupSettings,
     GroupSettingsFetchResult,
 )
+from clawchat_gateway.http_open import urlopen
 from clawchat_gateway.permissions import PermissionPolicy
 
 logger = logging.getLogger(__name__)
