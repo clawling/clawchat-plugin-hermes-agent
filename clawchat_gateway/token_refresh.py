@@ -56,6 +56,7 @@ class RefreshOutcome:
     refresh_token: str = ""
     error: str | None = None
     permanent_reason: str | None = None
+    code: str | None = None
 
 
 def proactive_margin_seconds(exp: int | float, iat: int | float | None) -> float:
@@ -193,10 +194,10 @@ class RefreshManager:
         the same in-flight future rather than firing parallel HTTP refreshes.
         """
         if not refresh_token:
-            return RefreshOutcome(status="skipped", error="no refresh token")
+            return RefreshOutcome(status="skipped", code="no_refresh_token", error="no refresh token")
         # Do not re-attempt for the same pair already proven dead.
         if (access_token, refresh_token) == self._rejected_credentials:
-            return RefreshOutcome(status="skipped", error="rejected token unchanged")
+            return RefreshOutcome(status="skipped", code="rejected_pair", error="rejected token unchanged")
         # In-flight dedupe.
         in_flight = self._in_flight
         if in_flight is not None and not in_flight.done():
@@ -206,7 +207,7 @@ class RefreshManager:
             if in_flight is not None and not in_flight.done():
                 return await asyncio.shield(in_flight)
             if (access_token, refresh_token) == self._rejected_credentials:
-                return RefreshOutcome(status="skipped", error="rejected token unchanged")
+                return RefreshOutcome(status="skipped", code="rejected_pair", error="rejected token unchanged")
             # Minimum-interval floor: a reconnect storm must not become a refresh
             # storm. Honor it only between attempts of the SAME token — a first
             # attempt on a newly-rotated/different access token is never blocked.
@@ -218,6 +219,7 @@ class RefreshManager:
             ):
                 return RefreshOutcome(
                     status="skipped",
+                    code="min_interval",
                     error="min interval not elapsed",
                 )
             future: asyncio.Future[RefreshOutcome] = asyncio.get_running_loop().create_future()
@@ -233,6 +235,9 @@ class RefreshManager:
                     future.cancel()
                 else:
                     future.set_exception(exc)
+                    # Mark it retrieved: with no coalesced waiter asyncio would log
+                    # the raw exception text at GC. Awaiters still receive it.
+                    future.exception()
             raise
         finally:
             self._in_flight = None
@@ -256,7 +261,7 @@ class RefreshManager:
                 should_continue=self._should_continue,
             )
         except RefreshSkipped as exc:
-            return RefreshOutcome(status="skipped", error=str(exc))
+            return RefreshOutcome(status="skipped", code="refresh_skipped", error=str(exc))
         except ClawChatApiError as exc:
             message = redact_refresh_message(exc.message, refresh_token, access_token)
             logger.warning("clawchat token refresh failure kind=%s status=%s code=%s: %s",
@@ -269,12 +274,12 @@ class RefreshManager:
                 try:
                     if self._persist_rejection is not None:
                         if await self._persist_rejection(refresh_token, **extra) is False:
-                            return RefreshOutcome(status="skipped", error="permanent refresh discarded")
+                            return RefreshOutcome(status="skipped", code="discarded", error="permanent refresh discarded")
                 except Exception:  # noqa: BLE001
                     logger.warning("clawchat revoked-refresh marker persistence failed")
                 try:
                     if await self._persist_logout(message, **extra) is False:
-                        return RefreshOutcome(status="skipped", error="permanent refresh discarded")
+                        return RefreshOutcome(status="skipped", code="discarded", error="permanent refresh discarded")
                 except Exception:  # noqa: BLE001
                     logger.warning("clawchat logout persistence failed", exc_info=True)
                 self._rejected_credentials = (access_token, refresh_token)
