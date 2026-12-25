@@ -200,6 +200,52 @@ def test_cdn_failure_keeps_cached_current(root, cdn, monkeypatch, caplog, failur
     assert 'WARNING' in caplog.text
 
 
+@pytest.mark.parametrize('cdn_up', [True, False])
+def test_orphan_temps_are_swept_even_without_cdn(root, cdn, cdn_up):
+    """A process that exits mid-download leaves its temp file; the next check removes it."""
+    if cdn_up:
+        cdn.publish(V1, BODY)
+    version_dir = root / 'v0.0.56'
+    version_dir.mkdir()
+    orphans = [root / 'tmpab12_xyz', version_dir / 'tmp0123abcd',
+               root / '.liveware.ab12_xyz.tmp', root / '.current.json.ab12_xyz.tmp']
+    kept = [root / 'tmp-notes.txt', root / 'tmpab12_xyz.bak', root / 'other' / 'tmpab12_xyz']
+    kept[-1].parent.mkdir()
+    for path in orphans + kept:
+        path.write_bytes(b'partial')
+    (root / 'tmpdirectory').mkdir()
+    (root / 'tmpdirec_ry').mkdir()  # matches the name but is not a file
+    cli.ensure_liveware_cli()
+    assert not [path for path in orphans if path.exists()]
+    assert all(path.exists() for path in kept) and (root / 'tmpdirec_ry').is_dir()
+    assert (cli.resolve_liveware_path() is not None) is cdn_up
+
+
+def test_temps_are_not_swept_without_the_install_lock(root, cdn, monkeypatch):
+    live = root / 'tmpab12_xyz'
+    live.write_bytes(b'another process is downloading')
+    def busy(fd, *, release=False):
+        raise TimeoutError('placeholder lock timeout')
+    monkeypatch.setattr(cli, '_lock_install_file', busy)
+    cli.ensure_liveware_cli()
+    assert live.exists() and cdn.calls == []
+
+
+def test_undeletable_orphan_does_not_block_install(root, cdn, monkeypatch):
+    cdn.publish(V1, BODY)
+    orphan = root / 'tmpab12_xyz'
+    orphan.write_bytes(b'partial')
+    real_unlink = os.unlink
+    def unlink(path, *args, **kwargs):
+        if os.fspath(path) == str(orphan):
+            raise PermissionError('placeholder in use')
+        return real_unlink(path, *args, **kwargs)
+    monkeypatch.setattr(cli.os, 'unlink', unlink)
+    cli.ensure_liveware_cli()
+    assert orphan.exists()
+    assert cli.resolve_liveware_path() == str(root / V1 / 'liveware')
+
+
 def test_legacy_flat_path_tracks_current(root, cdn, monkeypatch, caplog):
     """Older bundled skills run <dir>/liveware directly; it follows every switch."""
     (root / 'liveware').write_bytes(b'obvious-placeholder-old-pinned-cli')

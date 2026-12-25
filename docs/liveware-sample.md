@@ -86,7 +86,10 @@ a redirect anywhere else fails the check.
 `resolve_liveware_path()` returns the `current.json` binary only after its
 SHA-256 matches the recorded one (memoized by file identity). It resolves
 afresh on each call, so a switch never replaces a CLI command that is already
-running. A `.install.lock` file serializes checks across processes. PATH
+running. A `.install.lock` file serializes checks across processes. A process
+that exits mid-download leaves its temporary file behind; the next check
+deletes such leftovers (including those of older plugin releases) while
+holding the lock, before contacting the CDN. PATH
 `liveware` takes precedence and is neither verified nor modified.
 
 Failure handling:
