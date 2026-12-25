@@ -117,6 +117,22 @@ def handle_clawchat_cli(args: argparse.Namespace) -> int:
                         print(f"clawchat: {note}", file=sys.stderr)
             except Exception as exc:  # noqa: BLE001 — diagnostics must not break status
                 status["compression"] = {"error": type(exc).__name__}
+            try:
+                from clawchat_gateway.database_status import read_database_status
+                from clawchat_gateway.storage import MIGRATIONS, default_db_path
+
+                db_status = read_database_status(
+                    default_db_path(), expected_versions=frozenset(v for v, _, _ in MIGRATIONS),
+                )
+                status["local_database"] = db_status
+                if db_status.get("state") == "unavailable":
+                    reason = db_status.get("reason") or "unknown"
+                    print(
+                        f"clawchat: local database unavailable / 本地数据库不可用 ({reason})",
+                        file=sys.stderr,
+                    )
+            except Exception as exc:  # noqa: BLE001 — diagnostics must not break status
+                status["local_database"] = {"error": type(exc).__name__}
             print(json.dumps(status, indent=2, ensure_ascii=False))
             return 0
         try:

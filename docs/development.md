@@ -236,6 +236,34 @@ a host lock timeout fails closed before reading or writing the file.
 helper or have a counted `ALLOWLIST` entry with a B/C classification and a
 specific reason. Import aliases are outside the static scanner's coverage.
 
+### Local database initialization and status invariants
+
+- **Non-blocking unavailability:** `ClawChatStore.initialize()` runs the first
+  attempt synchronously; once `_initialized` or `_disabled` is set, later calls
+  return immediately without acquiring `_lock` (even while the single daemon
+  retry thread holds `_lock` during an attempt). The retry thread holds only a
+  weak reference to the store and exits on recovery or store garbage collection.
+- **Atomic migrations and WAL setup:** Each pending migration runs in its own
+  `BEGIN IMMEDIATE` transaction on an `isolation_level=None` connection,
+  re-reading `schema_migrations` inside the transaction and splitting statements
+  with `sqlite3.complete_statement` so trigger bodies remain intact. WAL setup
+  skips `PRAGMA journal_mode=WAL` when already in `wal` mode and retries
+  `SQLITE_BUSY` / `SQLITE_LOCKED` every 50 ms up to 5 s.
+- **Retry path and publication order:** Every initialization attempt resets
+  `db_path` to the initially configured path before `_relocate_legacy_db()`.
+  `_initialized = True` is published only after all migrations commit and the
+  connection closes, followed last by `_disabled = False`; half-initialized
+  state is never visible as available. Failure logs and reasons carry only error
+  class / `sqlite_errorname` (no paths, raw exception strings, or tracebacks).
+- **Single status-file writer:** Only a store opted in via `publish_status()`
+  (called once by the main gateway connection after acquiring the profile lock,
+  and revoked by `release_status()` before that lock is released)
+  writes or deletes `<db-filename>.status.json` via `atomic_file.atomic_write_text`
+  under its own `_status_lock` (never while holding `_lock`, always re-reading
+  current state under `_status_lock`). CLI and standalone processes never write
+  or delete the sidecar status file. On a filesystem without file locks several
+  gateways can run for one profile, and the record then reflects the last writer.
+
 Credential exit tests use `assert_no_secrets` from `tests/conftest.py` to check
 caller results, exceptions, logs and report payloads against obvious fake values.
 Redact credentials where values first become display text. Plugin-load and held-input

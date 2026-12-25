@@ -376,8 +376,12 @@ tests/fixtures/*
 !tests/test_owner_language.py
 !tests/test_recall_tombstone.py
 !tests/test_reconnect_copy.py
+# One stable READY resets ordinary reconnect backoff once across rejections.
+!tests/test_reconnect_rejection_backoff.py
 !tests/test_reconnect_takeover_backoff.py
 !tests/test_message_error_retryable.py
+# Refresh and credential watcher diagnostics stay bounded and credential-free.
+!tests/test_refresh_diagnostics.py
 !tests/test_refresh_revoked.py
 !tests/test_reply_quote_mode.py
 !tests/test_reply_to_agents.py
@@ -423,3 +427,5 @@ CLAUDE.md
 !tests/test_interrupted_turn_notice.py
 # Bearer business-code auth rejection shares one gateway refresh and one REST retry.
 !tests/test_business_401_refresh.py
+# Local SQLite initialization retries in the background, publishes gateway status, and recovers runtime state.
+!tests/test_database_recovery.py

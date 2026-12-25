@@ -505,7 +505,7 @@ These reconnect values are **fixed constants, not `extra.*` keys**
 
 | Constant | Value | Purpose |
 | --- | --- | --- |
-| `BACKOFF_RESET_AFTER_SECONDS` | `5.0` | READY time after which the exponential backoff resets to `reconnect_initial_delay_ms`. **Not applied when the connection ended in a takeover** — see below. |
+| `BACKOFF_RESET_AFTER_SECONDS` | `5.0` | Each connection that stays READY this long resets ordinary backoff once, to `reconnect_initial_delay_ms`, on a normal or exceptional disconnect. Consecutive retryable handshake rejections then double the delay up to `reconnect_max_delay_ms`. Close codes `4001`, `4002` and `4010` do not apply this reset. |
 | `TAKEOVER_BACKOFF_FLOOR_SECONDS` | `60.0` | Minimum wait before reconnecting after the server closed the socket with `4001` (a newer session for the same `(user_id, device_id)` took over). Doubles per consecutive eviction. |
 | `TAKEOVER_BACKOFF_MAX_SECONDS` | `600.0` | Ceiling for that escalation. |
 | `INSTANCE_LOCK_RETRY_SECONDS` | `30.0` | Retry a host-local lock while in STANDBY; these waits do not consume `reconnect_max_retries`. |
@@ -609,6 +609,16 @@ exporting them yourself has no effect.
 ## Database location
 
 Plugin SQLite lives under `$HERMES_HOME/clawchat/`: `clawchat.sqlite` for the default profile, `clawchat-<profile>.sqlite` for named profiles. See [Upgrade notes](#upgrade-notes) for relocation.
+
+### Local database recovery
+
+When SQLite initialization fails, the store marks itself unavailable and retries in a background daemon thread with exponential backoff (starting at 1 s, doubling up to 60 s) until initialization succeeds. The plugin never deletes, renames, or recreates a corrupted database file; a legacy file without a valid SQLite header is left in place instead of being relocated. Damage beyond the header is detected after relocation, which moves the file without changing its contents. While unavailable, `hermes clawchat status` reports `local_database.state: "unavailable"` with a short reason and stderr notice; once the underlying issue is resolved, the running gateway recovers automatically without requiring a restart.
+
+If the database stays unavailable, check:
+
+- **Permissions and ownership:** the data directory and SQLite files (`.sqlite`, `-wal`, `-shm`) must be readable and writable by the user running the gateway.
+- **Disk space and mount state:** verify the filesystem is not full or mounted read-only.
+- **File integrity:** if the reason indicates corruption (`SQLITE_CORRUPT` / `SQLITE_NOTADB`), back up and inspect or repair the SQLite file manually before restarting.
 
 ## Memory
 

@@ -1012,6 +1012,15 @@ class LivewareSampleSupervisor:
                 await d.wait_cli_ready()
             if self._stopped:
                 return
+            init_store = getattr(d.store, "initialize", None)
+            if callable(init_store):
+                init_store()
+            if getattr(d.store, "unavailable", False) is True:
+                self._log.info(
+                    "liveware-sample start deferred: local database unavailable (%s)",
+                    getattr(d.store, "unavailable_reason", None) or "unavailable",
+                )
+                return
             key = dict(platform=d.platform, account_id=d.account_id)
             row = d.store.get_liveware_sample(**key)
             if row is not None and getattr(row, "status", None) == "disabled":

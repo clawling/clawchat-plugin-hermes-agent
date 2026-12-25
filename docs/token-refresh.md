@@ -52,10 +52,10 @@ normalized; booleans and strings are rejected):
 | HTTP status / integer `code` | meaning | class |
 |--------|---------|-------|
 | HTTP 200 + `0` | success; `data = { access_token, refresh_token }` — **rotated**; the old refresh token is dead for normal use (the backend only tolerates a replay of it inside the short grace window — see Rotation hazard) | success |
-| HTTP 200 + `10003` (`CodeInvalidRefresh`) | refresh token not found / revoked / expired / **device mismatch** | **PERMANENT** → auto-logout |
-| HTTP 200 + `400` | bad body / missing or oversized device id | **PERMANENT (client bug)** → auto-logout |
+| HTTP 200 + `10003` (`CodeInvalidRefresh`) | refresh token not found / revoked / expired / **device mismatch**; optional plain-object `data.reason == "account_deleted"` distinguishes owner account deletion | **PERMANENT** → auto-logout |
+| HTTP 200 + `400` | bad body / missing or oversized device id (ignores `data.reason`) | **PERMANENT (client bug)** → auto-logout |
 | HTTP 200 + `1` (`CodeInternal`) | server internal error (no rotation committed) | **TRANSIENT** → retry |
-| non-200 + parseable JSON integer `10003` | invalid refresh, including an urllib HTTPError body | **PERMANENT** → auto-logout |
+| non-200 + parseable JSON integer `10003` | invalid refresh, including an urllib HTTPError body (also reads optional `data.reason == "account_deleted"`) | **PERMANENT** → auto-logout |
 | all other non-200 responses (including `400`) / network errors | HTML, malformed JSON and string codes do not prove revocation | **TRANSIENT** → retry |
 
 OpenClaw applies the same classification, including the non-200 `10003`
@@ -291,18 +291,30 @@ identity-bound reconnect prompt; stale or unconfirmed results follow §H.3 / §H
    partial clear results and its complete four-step sequence are in §H.1 / §H.6. **Keep** `user_id` /
    `owner_user_id` / `agent_id` so re-pair reuses the same identity (re-pair mode).
 2. **Status:** set the account to not-connected / not-configured / not-running with
-   `lastError` = "token expired — re-pair required", via the existing auth-failure path.
-3. **Recovery entrypoint:** the owner sends the agent the **reconnect prompt** from the
-   ClawChat app (a connect code bound to this identity; the agent follows the public
-   reconnect page). `/clawchat-activate <CODE>` / `openclaw channels login` /
-   `hermes clawchat activate <CODE>` remain the mechanics underneath; the bound code
-   usually restores the incumbent identity on its own, and if activation still reports
-   it as already paired, run it again with `--repair`. Credentials are re-fed to the
-   wait-for-activation loop — no process restart needed.
+   `lastError` = `"token expired — re-pair required"`, via the existing auth-failure path.
+   When an accepted permanent `10003` carries exact `data.reason == "account_deleted"`
+   (plain JSON object `data`), `lastError` is instead
+   `"owner account deleted — new connection code required"`. Absent, unknown, non-string
+   or non-object `data`, and any non-`10003` code (including `400`), keep the default text.
+3. **Recovery entrypoint:** for ordinary expiry, the owner sends the agent the
+   **reconnect prompt** from the ClawChat app (a connect code bound to this identity; the
+   agent follows the public reconnect page). `/clawchat-activate <CODE>` /
+   `openclaw channels login` / `hermes clawchat activate <CODE>` remain the mechanics
+   underneath; the bound code usually restores the incumbent identity on its own, and if
+   activation still reports it as already paired, run it again with `--repair`. When the
+   owner's account was deleted (`account_deleted`), add the agent again with a new
+   connection code from another ClawChat account (in Hermes, `--new-account` replaces the
+   stored profile identity). Credentials are re-fed to the wait-for-activation loop — no
+   process restart needed.
 4. **User-visible notification**: emit a status/chat message in addition to logs:
-   *"ClawChat token expired and could not be refreshed. Ask your owner to send you the
-   reconnect prompt from the ClawChat app, then follow
-   https://agent-connection.clawling.com/reconnect.md."*
+   - Default permanent failure:
+     *"ClawChat token expired and could not be refreshed. Ask your owner to send you the
+     reconnect prompt from the ClawChat app, then follow
+     https://agent-connection.clawling.com/reconnect.md."*
+   - `10003` with `data.reason == "account_deleted"`:
+     *"Your owner's ClawChat account has been deleted. Add this agent again with a new
+     connection code from another ClawChat account."* (omits the reconnect prompt and
+     reconnect guide URL).
    Keep wording identical across both plugins.
 
 ### C.2 Hermes recovery unification
@@ -351,6 +363,33 @@ takeover streak and applies these floors.
 
 ---
 
+### Refresh diagnostics
+
+Each Hermes connection logs the first occurrence of each distinct event and
+field combination at INFO, then at most once every 300 seconds. `suppressed`
+counts repeats since the previous entry. These entries omit credentials,
+URLs, user identifiers and exception messages.
+
+| Event | Fields and meaning |
+| --- | --- |
+| `refresh_skipped` | `trigger` is `startup`, `activation`, `hello_fail`, `proactive` or `rest`. The `code` identifies the guard below. |
+| `refresh_request_started` | The worker thread is running and makes its final ownership checks next. If they fail, no request is sent and `refresh_attempt_error` or `refresh_skipped` follows. `proxy` (urllib) and `ws_proxy` (websockets) report proxy selection for each destination as `yes`, `no` or `unknown`. This event does not confirm server receipt. |
+| `refresh_request_failed` | `code=error` and exception `type`, including the underlying reason type for `URLError`. |
+| `refresh_attempt_error` | `code=error` and exception `type` for an exception escaping the attempt, including device lookup, client setup or worker submission. Cancellation records only `code=cancelled`. |
+| `credential_watch_exited` | `reason` is `stopping`, `source_changed`, `source_revoked`, `source_suspended`, `database_recovery`, `not_ready`, `cancelled` or `error` (with `type`). |
+| `backoff_reset` | The supervisor resets the retry count and delay for `reason=stable_ready` or `reason=token_refreshed`. |
+
+Skip codes distinguish unavailable prerequisites (`no_manager`, `no_refresh_token`,
+`auth_failed`, `locks_not_held`, `installation_superseded`), source checks
+(`source_changed`, `source_revoked`, `source_suspended`), and manager decisions
+(`rejected_pair`, `min_interval`, `refresh_skipped` for a local pre-HTTP guard,
+`discarded` for a stale permanent failure). A late result can also report
+`credentials_changed` or `rotation_saved_superseded`. With `trigger=hello_fail`,
+`not_due` means the reason was not a token rejection and the token is not near
+expiry, `auth_unavailable` means the server's auth backend was down, and
+`credentials_changed` means the rejected attempt used replaced credentials. An outcome without a
+recognized code reports `unknown`.
+
 ## E. Device-id (refresh precondition)
 
 The refresh endpoint requires `X-Device-Id` equal to the **connect-time** device id.
@@ -398,6 +437,10 @@ value per profile. Boot warns when the resolved id is volatile. See
 - Persistence ordering — OpenClaw, store-less, and Hermes (unchanged): rotated token written to
   both stores **before** in-memory swap.
 - Permanent failure clears creds in both stores, flips not-configured, emits the user message.
+  `10003` with `data.reason == "account_deleted"` (HTTP 200 and non-200) emits the account-deleted
+  message and `lastError`, persists the reason across in-process re-entry and restart, overwrites
+  it with `NULL` on a later generic rejection, clears it on new activation, and ignores non-object
+  `data`, unknown/non-string reasons and non-`10003` codes.
 - WS: proactive success reconnects with the new token; REST success keeps a healthy WS; no reconnect with dead
   token while refresh in-flight.
 - (server returns 10003 after the grace window) Transient→`10003` escalation auto-logs-out.
@@ -464,9 +507,16 @@ token (§D); that is not the revocation path.
 
 A current, confirmed permanent refresh failure records a fingerprint before clearing credentials and waiting for activation.
 
-1. Writes the rejected refresh token's SHA-256 hex fingerprint and rejection
-   time to SQLite (`revoked_refresh_tokens`, migration 12), before clearing
-   credentials. The marker never contains the plaintext token.
+1. Writes the rejected refresh token's SHA-256 hex fingerprint, rejection
+   time and optional nullable `reason` to SQLite (`revoked_refresh_tokens`,
+   migration 12; `reason` column added in migration 19), before clearing
+   credentials. The marker never contains the plaintext token. An accepted
+   `10003` with `data.reason == "account_deleted"` stores `"account_deleted"`;
+   older rows without the column and generic rejections store `NULL` (and a
+   later generic rejection overwrites a stored reason with `NULL`). The stored
+   reason is read on in-process wait-for-activation re-entry and after a
+   process restart, and is cleared together with the marker row on successful
+   activation adoption.
 2. Writes empty `CLAWCHAT_TOKEN` / `CLAWCHAT_REFRESH_TOKEN` tombstones in `.env`
    and blanks the SQLite `activations` token columns, preserving identity.
    Each clear result is logged; a failed clear leaves the durable guard active.
@@ -484,6 +534,12 @@ A current, confirmed permanent refresh failure records a fingerprint before clea
 4. Surfaces a user-visible message (in addition to logs):
 
    > ClawChat token expired and could not be refreshed. Ask your owner to send you the reconnect prompt from the ClawChat app, then follow https://agent-connection.clawling.com/reconnect.md.
+
+   When the accepted `10003` carried `data.reason == "account_deleted"`, the
+   status reason is `"owner account deleted — new connection code required"`
+   and the user-visible message is instead:
+
+   > Your owner's ClawChat account has been deleted. Add this agent again with a new connection code from another ClawChat account.
 
 Ownership uncertainty and late-result exceptions are specified in §H.3 and §H.6.
 

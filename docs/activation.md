@@ -326,16 +326,26 @@ identity, closes the socket and waits for activation. The user sees:
 
 > ClawChat token expired and could not be refreshed. Ask your owner to send you the reconnect prompt from the ClawChat app, then follow https://agent-connection.clawling.com/reconnect.md.
 
+When a permanent `10003` refresh failure carries `data.reason == "account_deleted"`,
+the plugin performs the same cleanup and wait-for-activation flow, persists the
+reason alongside the revoked-refresh marker (surviving re-entry and restart),
+and instead surfaces:
+
+> Your owner's ClawChat account has been deleted. Add this agent again with a new connection code from another ClawChat account.
+
 The [Hermes appendix](./token-refresh.md#h1-confirmed-permanent-logout-and-adoption-guards)
 specifies the four logout steps, durable fingerprint guard and adoption checks.
 
-**Operator recovery:** do not spend a fresh connect code on it. The owner sends
-the agent the reconnect prompt from the ClawChat app (its code is bound to this
-agent). Follow the reconnect page above and use any activation entrypoint.
-Activation usually restores the identity on its own; if it still reports the
-identity as already paired, re-run with `--repair`. The waiting supervisor adopts
-the new credentials without a Hermes restart, including after an env-booted
-process's first permanent refresh failure.
+**Operator recovery:** for ordinary token expiry, do not spend a fresh connect
+code on it. The owner sends the agent the reconnect prompt from the ClawChat app
+(its code is bound to this agent). Follow the reconnect page above and use any
+activation entrypoint. Activation usually restores the identity on its own; if
+it still reports the identity as already paired, re-run with `--repair`. After
+`account_deleted`, add the agent again with a new connection code from another
+ClawChat account using `--new-account` (since the previous profile identity
+remains in `config.yaml`). The waiting supervisor adopts the new credentials
+without a Hermes restart, including after an env-booted process's first
+permanent refresh failure.
 
 ### Device-id column (SQLite migration)
 
