@@ -45,6 +45,10 @@ CURRENT_FILE = "current.json"
 _VERSION_RE = re.compile(r"v([0-9]+)\.([0-9]+)\.([0-9]+)", re.ASCII)
 _SUMS_LINE_RE = re.compile(r"([0-9a-fA-F]{64}) [ *](.+)", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+# Only names this module creates: ``tempfile.mkstemp`` downloads and
+# ``atomic_file`` staging files for the flat binary and ``current.json``.
+_TEMP_NAME_RE = re.compile(
+    r"tmp[a-z0-9_]{8}|\.(?:liveware(?:\.exe)?|current\.json)\.[a-z0-9_]{8}\.tmp", re.ASCII)
 _META_TIMEOUT = 10.0
 _VERSION_MAX_BYTES = 1024
 _SUMS_MAX_BYTES = 64 * 1024
@@ -500,6 +504,39 @@ def _prune(root: Path, keep: set[str | None]) -> None:
             shutil.rmtree(child, ignore_errors=True)
 
 
+def _sweep_orphan_temps(root: Path) -> None:
+    """Best effort: delete temporary files left by processes that exited early.
+
+    Downloads run on daemon threads, so a process that exits mid-download
+    never reaches its own cleanup. The caller holds the install lock and every
+    writer holds it while its temporary file is live, so a match is an orphan.
+    """
+    removed = 0
+    try:
+        with os.scandir(root) as entries:
+            children = list(entries)
+        dirs = [root, *(Path(child.path) for child in children
+                        if _VERSION_RE.fullmatch(child.name)
+                        and child.is_dir(follow_symlinks=False))]
+    except OSError:
+        return
+    for directory in dirs:
+        try:
+            with os.scandir(directory) as entries:
+                orphans = [entry for entry in entries if _TEMP_NAME_RE.fullmatch(entry.name)
+                           and entry.is_file(follow_symlinks=False)]
+        except OSError:
+            continue
+        for entry in orphans:
+            try:
+                os.unlink(entry.path)
+                removed += 1
+            except OSError:
+                pass  # e.g. still open on Windows: a later check retries
+    if removed:
+        logger.info("ClawChat: removed %d leftover liveware temporary file(s)", removed)
+
+
 def _publish_legacy_copy(root: Path, version: str, digest: str) -> None:
     """Keep ``<dir>/liveware[.exe]`` equal to the current verified binary.
 
@@ -587,6 +624,7 @@ def ensure_liveware_cli() -> None:
             try:
                 _lock_install_file(fd)
                 locked = True
+                _sweep_orphan_temps(d)
                 _check_and_install(d, asset)
             finally:
                 try:
