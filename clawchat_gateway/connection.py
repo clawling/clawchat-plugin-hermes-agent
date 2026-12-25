@@ -121,14 +121,8 @@ def _refresh_proxy(base_url: str) -> str:
         request = urllib.request.Request(base_url)
         if not request.host:
             return "unknown"
-        # urlopen reuses its opener. ProxyHandler captures the scheme mapping
-        # when installed, but checks the host bypass list on every request.
-        opener = getattr(urllib.request, "_opener", None)
-        if opener is None:
-            configured = bool(urllib.request.getproxies().get(request.type))
-        else:
-            handlers = opener.handle_open.get(request.type, ())
-            configured = any(isinstance(h, urllib.request.ProxyHandler) for h in handlers)
+        # http_open.urlopen reads the proxy settings for every request.
+        configured = bool(urllib.request.getproxies().get(request.type))
         if not configured or urllib.request.proxy_bypass(request.host):
             return "no"
         return "yes"
