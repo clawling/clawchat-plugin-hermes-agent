@@ -11,9 +11,16 @@ import stat
 import threading
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, TypeVar
+import weakref
 
+from clawchat_gateway.database_status import (
+    clear_database_status,
+    format_db_error_reason,
+    write_database_status,
+)
 from clawchat_gateway.hermes_home import hermes_home
 from clawchat_gateway.tool_grants import (
     PENDING_TTL_MS, _finite, is_pending_tool_grant_payload,
@@ -40,13 +47,22 @@ def _private_mode(path: Path, mode: int) -> None:
         with _mode_warning_lock:
             if not _mode_warning_emitted:
                 _mode_warning_emitted = True
-                logger.warning("clawchat credential storage chmod failed: %s", path)
+                logger.warning(
+                    "clawchat credential storage chmod failed: %s",
+                    "data directory" if path.is_dir() else "database file",
+                )
 
 
 DB_FILENAME = "clawchat.sqlite"
 CLAWCHAT_DIRNAME = "clawchat"
+_SQLITE_HEADER = b"SQLite format 3\x00"
 _PROFILE_SAFE = re.compile(r"[^A-Za-z0-9_-]+")
 BOOTSTRAP_CLAIM_STALE_AFTER_MS = 10 * 60 * 1000
+INIT_RETRY_INITIAL_SECONDS = 1.0
+INIT_RETRY_MAX_SECONDS = 60.0
+INIT_WARNING_INTERVAL_SECONDS = 30 * 60.0
+WAL_BUSY_RETRY_INTERVAL_SECONDS = 0.05
+WAL_BUSY_RETRY_TIMEOUT_SECONDS = 5.0
 
 _T = TypeVar("_T")
 
@@ -625,47 +641,311 @@ class _InboundReceiptRegistrationCancelled(Exception):
     """Abort a registration transaction without reporting a storage failure."""
 
 
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    """Split migration SQL into single statements, preserving trigger bodies."""
+    statements: list[str] = []
+    buf = ""
+    pos = 0
+    length = len(sql)
+    while pos < length:
+        semi = sql.find(";", pos)
+        if semi == -1:
+            buf += sql[pos:]
+            break
+        buf += sql[pos : semi + 1]
+        pos = semi + 1
+        if not buf.strip().strip(";"):
+            buf = ""
+            continue
+        if sqlite3.complete_statement(buf):
+            statements.append(buf.strip())
+            buf = ""
+    tail = buf.strip()
+    if tail:
+        statements.append(tail)
+    return statements
+
+
+def _is_sqlite_busy_or_locked(exc: sqlite3.OperationalError) -> bool:
+    err_name = getattr(exc, "sqlite_errorname", None)
+    if isinstance(err_name, str) and (
+        err_name.startswith("SQLITE_BUSY") or err_name.startswith("SQLITE_LOCKED")
+    ):
+        return True
+    err_code = getattr(exc, "sqlite_errorcode", None)
+    if isinstance(err_code, int) and (err_code & 0xFF) in (5, 6):
+        return True
+    msg = str(exc).lower()
+    return "database is locked" in msg or "database table is locked" in msg
+
+
+def _ensure_wal_mode(conn: sqlite3.Connection) -> None:
+    deadline: float | None = None
+    while True:
+        try:
+            row = conn.execute("PRAGMA journal_mode").fetchone()
+            if row and isinstance(row[0], str) and row[0].lower() == "wal":
+                return
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as exc:
+            if not _is_sqlite_busy_or_locked(exc):
+                raise
+            now = time.monotonic()
+            if deadline is None:
+                deadline = now + WAL_BUSY_RETRY_TIMEOUT_SECONDS
+            remaining = deadline - now
+            if remaining <= 0:
+                raise
+            time.sleep(min(WAL_BUSY_RETRY_INTERVAL_SECONDS, remaining))
+
+
+def _init_retry_loop(
+    store_ref: weakref.ReferenceType[ClawChatStore],
+    stop_event: threading.Event,
+) -> None:
+    """Retry failed database initialization with capped exponential backoff."""
+    delay = INIT_RETRY_INITIAL_SECONDS
+    try:
+        while True:
+            # Never hold a strong reference across the wait so the store can be GC'd.
+            if stop_event.wait(delay):
+                return
+            store = store_ref()
+            if store is None:
+                return
+            try:
+                done = store._retry_initialize_once()
+            finally:
+                del store
+            if done:
+                return
+            delay = min(delay * 2.0, INIT_RETRY_MAX_SECONDS)
+    finally:
+        store = store_ref()
+        if store is not None:
+            with store._retry_lock:
+                if store._retry_thread is threading.current_thread():
+                    store._retry_thread = None
+                    store._retry_active = False
+
+
 class ClawChatStore:
     def __init__(self, db_path: Path | str | None = None) -> None:
-        self.db_path = Path(db_path) if db_path is not None else default_db_path()
+        configured = Path(db_path) if db_path is not None else default_db_path()
+        self._configured_db_path = configured
+        self.db_path = configured
         self._initialized = False
         self._disabled = False
+        self._unavailable_reason: str | None = None
+        self._unavailable_since: str | None = None
+        self._init_attempts = 0
+        self._last_init_warning_at: float | None = None
+        self._last_init_warning_reason: str | None = None
         self._lock = threading.Lock()
+        self._retry_lock = threading.Lock()
+        self._retry_thread: threading.Thread | None = None
+        self._retry_active = False
+        self._status_lock = threading.Lock()
+        self._status_owner: object | None = None
+        self._status_settled = False
 
-    def initialize(self) -> None:
-        with self._lock:
-            if self._initialized or self._disabled:
+    @property
+    def unavailable(self) -> bool:
+        return self._disabled
+
+    @property
+    def unavailable_reason(self) -> str | None:
+        return self._unavailable_reason if self._disabled else None
+
+    def publish_status(
+        self, owner: object = "gateway", still_owner: Callable[[], bool] = lambda: True,
+    ) -> None:
+        """Publish health for the connection that holds the profile lock."""
+        with self._status_lock:
+            if still_owner():
+                self._status_owner = owner
+                self._sync_status_file_locked()
+
+    def release_status(self, owner: object) -> None:
+        """Stop writing before another process can take over the profile lock."""
+        with self._status_lock:
+            if self._status_owner is owner:
+                self._status_owner = None
+
+    def _sync_status_file(self) -> bool:
+        """Return False while an owned record still differs from the real state."""
+        with self._status_lock:
+            if self._status_owner is None:
+                return True
+            self._sync_status_file_locked()
+            return self._status_settled
+
+    def _sync_status_file_locked(self) -> None:
+        if self._disabled:
+            self._status_settled = write_database_status(
+                self._configured_db_path,
+                reason=self._unavailable_reason or "unknown",
+                failed_at=self._unavailable_since or _utc_now_iso(),
+            )
+        else:
+            self._status_settled = clear_database_status(self._configured_db_path)
+
+    def _ensure_retry_thread(self) -> None:
+        with self._retry_lock:
+            if self._initialized or not self._disabled:
                 return
+            if self._retry_thread is not None and self._retry_thread.is_alive():
+                self._retry_active = True
+                return
+            stop_event = threading.Event()
+            weakref.finalize(self, stop_event.set)
+            store_ref = weakref.ref(self)
+            thread = threading.Thread(
+                target=_init_retry_loop,
+                args=(store_ref, stop_event),
+                name=f"clawchat-db-init-retry-{self._configured_db_path.name}",
+                daemon=True,
+            )
+            try:
+                thread.start()
+            except Exception as exc:  # noqa: BLE001 — retry thread failure must not raise
+                self._retry_thread = None
+                self._retry_active = False
+                logger.debug(
+                    "clawchat database retry thread start failed reason=%s",
+                    format_db_error_reason(exc),
+                )
+                return
+            self._retry_thread = thread
+            self._retry_active = True
+
+    def _retry_initialize_once(self) -> bool:
+        # A record that could not be removed must not outlive the recovery.
+        return self._run_initialize_attempt(is_retry=True) and self._sync_status_file()
+
+    def _run_initialize_attempt(self, *, is_retry: bool) -> bool:
+        sync_status = False
+        succeeded = False
+        with self._lock:
+            if self._initialized:
+                return True
+            if not is_retry and self._disabled:
+                return False
+            was_disabled = self._disabled
+            prev_reason = self._unavailable_reason
+            self._init_attempts += 1
+            # Always start from the configured path so a previous failed legacy
+            # relocation cannot stick this process on the old file.
+            self.db_path = self._configured_db_path
             try:
                 self._relocate_legacy_db()
                 self.db_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 _private_mode(self.db_path.parent, 0o700)
-                conn = sqlite3.connect(self.db_path)
+                conn = sqlite3.connect(self.db_path, isolation_level=None)
                 try:
-                    conn.execute("PRAGMA journal_mode=WAL")
+                    _ensure_wal_mode(conn)
                     applied = self._applied_migrations(conn)
                     for version, name, sql in MIGRATIONS:
                         if version in applied:
                             continue
-                        applied_at = _now_ms()
-                        escaped_name = name.replace("'", "''")
-                        conn.executescript(
-                            "BEGIN;\n"
-                            f"{sql}\n"
-                            "INSERT INTO schema_migrations(version, name, applied_at) "
-                            f"VALUES ({version}, '{escaped_name}', {applied_at});\n"
-                            "COMMIT;"
-                        )
+                        conn.execute("BEGIN IMMEDIATE")
+                        try:
+                            applied = self._applied_migrations(conn)
+                            if version in applied:
+                                conn.execute("ROLLBACK")
+                                continue
+                            for stmt in _split_sql_statements(sql):
+                                conn.execute(stmt)
+                            conn.execute(
+                                "INSERT INTO schema_migrations(version, name, applied_at) "
+                                "VALUES (?, ?, ?)",
+                                (version, name, _now_ms()),
+                            )
+                            conn.execute("COMMIT")
+                            applied.add(version)
+                        except BaseException:
+                            if conn.in_transaction:
+                                try:
+                                    conn.execute("ROLLBACK")
+                                except sqlite3.Error:
+                                    pass
+                            raise
+                    # The -wal / -shm files exist only while the connection is open.
                     self._chmod_private()
-                    self._initialized = True
                 finally:
                     conn.close()
-            except Exception:  # noqa: BLE001
+                attempts = self._init_attempts
+                self._init_attempts = 0
+                self._last_init_warning_at = None
+                self._last_init_warning_reason = None
+                # Publish only after every migration committed and the connection closed.
+                self._initialized = True
+                self._disabled = False
+                self._unavailable_reason = None
+                self._unavailable_since = None
+                if was_disabled:
+                    logger.info(
+                        "clawchat database initialization recovered attempts=%d",
+                        attempts,
+                    )
+                sync_status = True
+                succeeded = True
+            except Exception as exc:  # noqa: BLE001
+                reason = format_db_error_reason(exc)
+                reason_changed = (not was_disabled) or (reason != prev_reason)
+                self._unavailable_reason = reason
+                if reason_changed or self._unavailable_since is None:
+                    self._unavailable_since = _utc_now_iso()
                 self._disabled = True
-                logger.warning(
-                    "clawchat database initialization failed; disabling writes",
-                    exc_info=True,
-                )
+                now_mono = time.monotonic()
+                if not was_disabled:
+                    self._last_init_warning_at = now_mono
+                    self._last_init_warning_reason = reason
+                    logger.warning(
+                        "clawchat database initialization failed reason=%s; retrying in background",
+                        reason,
+                    )
+                else:
+                    interval_elapsed = (
+                        self._last_init_warning_at is None
+                        or (now_mono - self._last_init_warning_at) >= INIT_WARNING_INTERVAL_SECONDS
+                    )
+                    if reason_changed or interval_elapsed:
+                        self._last_init_warning_at = now_mono
+                        self._last_init_warning_reason = reason
+                        logger.warning(
+                            "clawchat database initialization retry failed reason=%s attempts=%d; will keep retrying",
+                            reason,
+                            self._init_attempts,
+                        )
+                    else:
+                        logger.debug(
+                            "clawchat database initialization retry failed reason=%s attempts=%d",
+                            reason,
+                            self._init_attempts,
+                        )
+                # A full or read-only disk can refuse the record too; try again.
+                sync_status = reason_changed or not self._status_settled
+                succeeded = False
+        if not succeeded:
+            self._ensure_retry_thread()
+        if sync_status:
+            self._sync_status_file()
+        return succeeded
+
+    def initialize(self) -> None:
+        if self._initialized:
+            return
+        if self._disabled:
+            if not self._retry_active:
+                self._ensure_retry_thread()
+            return
+        self._run_initialize_attempt(is_retry=False)
 
     def _tool_grants_connection(self) -> sqlite3.Connection:
         # Grant APIs propagate errors; a failed write must never look successful.
@@ -1531,20 +1811,37 @@ class ClawChatStore:
 
     def mark_revoked_refresh_token(
         self, *, platform: str, account_id: str, refresh_token: str,
-        reason: str | None = None,
+        reason: str | None = None, rejected_at: int | None = None,
+        still_current: Callable[[], bool] = lambda: True,
     ) -> bool:
+        """``rejected_at`` dates a deferred write, which yields to anything newer.
+
+        ``still_current`` runs under the write lock, so a clear that already
+        dropped the request cannot be undone by a late writer.
+        """
         fingerprint = refresh_token_fingerprint(refresh_token)
         stored_reason = reason if type(reason) is str and reason else None
 
         def write(conn: sqlite3.Connection) -> bool:
+            if rejected_at is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                if not still_current():
+                    return False
+                if conn.execute(
+                    "SELECT 1 FROM activations WHERE platform = ? AND account_id = ? AND activated_at > ?",
+                    (platform, account_id, rejected_at),
+                ).fetchone():
+                    return True
             conn.execute(
                 """INSERT INTO revoked_refresh_tokens
                    (platform, account_id, fingerprint, rejected_at, reason) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(platform, account_id) DO UPDATE SET
                    fingerprint = excluded.fingerprint,
                    rejected_at = excluded.rejected_at,
-                   reason = excluded.reason""",
-                (platform, account_id, fingerprint, _now_ms(), stored_reason),
+                   reason = excluded.reason
+                   WHERE ? OR excluded.rejected_at > revoked_refresh_tokens.rejected_at""",
+                (platform, account_id, fingerprint,
+                 _now_ms() if rejected_at is None else rejected_at, stored_reason, rejected_at is None),
             )
             return True
 
@@ -2007,8 +2304,16 @@ class ClawChatStore:
             return self._inbound_receipt_transaction(register)
         except _InboundReceiptRegistrationCancelled:
             return "cancelled"
-        except Exception:
-            logger.error("clawchat inbound receipt connection registration failed")
+        except Exception as exc:
+            reason = (
+                self.unavailable_reason
+                if self._disabled and self.unavailable_reason
+                else format_db_error_reason(exc)
+            )
+            logger.error(
+                "clawchat inbound receipt connection registration failed reason=%s",
+                reason,
+            )
             return None
 
     def upsert_inbound_receipt(
@@ -3019,6 +3324,11 @@ class ClawChatStore:
         legacy = target.parent.parent / DB_FILENAME
         if legacy == target or not legacy.exists():
             return
+        with legacy.open("rb") as stream:
+            header = stream.read(len(_SQLITE_HEADER))
+        if header and header != _SQLITE_HEADER:
+            # Leave a damaged database where the operator can find it.
+            raise sqlite3.DatabaseError("legacy file is not a database")
         try:
             target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             _private_mode(target.parent, 0o700)
@@ -3026,10 +3336,10 @@ class ClawChatStore:
                 src = legacy.with_name(legacy.name + suffix)
                 if src.exists():
                     src.replace(target.with_name(target.name + suffix))
-        except Exception:  # noqa: BLE001
+        except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "clawchat db relocation failed; opening legacy path in place",
-                exc_info=True,
+                "clawchat db relocation failed reason=%s; opening legacy path in place",
+                format_db_error_reason(exc),
             )
             if legacy.exists():
                 self.db_path = legacy
