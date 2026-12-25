@@ -53,14 +53,67 @@ until someone restarts it.
 
 ### CLI verification
 
-The plugin download pins the CLI version and per-platform SHA-256 digests
-shipped in the plugin (`LIVEWARE_CLI_VERSION` / `LIVEWARE_CLI_SHA256` in
-`clawchat_gateway/liveware_cli.py`). Only verified binaries become executable. A
-cached binary must match this process's pinned digest; otherwise it is
-re-downloaded. A `.install.lock` file serializes cache verification and
-installation across processes. PATH `liveware` takes precedence and is not
-verified or modified. Downloads have a 64 MiB cap, a 240s total deadline and
-one retry; failures are recorded in the gateway log.
+The plugin does not pin a CLI version; it follows the publisher's latest
+release on `https://media.clawling.chat/liveware/`
+(`clawchat_gateway/liveware_cli.py`). A background thread checks once at
+startup and then every 24 hours:
+
+1. GET `version.txt` (10s, at most 1 KiB). After trailing whitespace is
+   dropped it must match `^v\d+\.\d+\.\d+$`; anything else keeps the
+   current CLI.
+2. GET `releases/<version>/SHA256SUMS` (10s, at most 64 KiB) and take this
+   platform's line (`<64 hex> <space|*><asset>`). No line, or two lines with
+   different digests, means the release is unavailable for this platform.
+3. GET `releases/<version>/<asset>` (`liveware-{darwin,linux}-{amd64,arm64}`,
+   `liveware-windows-{amd64,arm64}.exe`) into a temporary file, with a 60s
+   per-request timeout, a 240s total deadline, a 64 MiB cap and one retry.
+   Only bytes whose SHA-256 matches step 2 are made executable and renamed
+   into `<HERMES_HOME>/clawchat/liveware/<version>/liveware[.exe]`.
+4. Atomically write `current.json` = `{version, sha256, checkedAt}` (ISO
+   UTC). Older version directories are deleted except the current and the
+   previous one.
+5. Copy the verified binary to the flat path
+   `<HERMES_HOME>/clawchat/liveware/liveware[.exe]` (temporary file, fsync,
+   rename), which bundled skills run directly. If that file cannot be
+   replaced (a running `.exe` on Windows), the old copy stays and the next
+   check retries.
+
+The two metadata requests are retried once after 2s on network errors,
+timeouts, 429 and 5xx. Requests carry a non-default User-Agent, go only to
+HTTPS on that fixed host, and follow at most 3 redirects on the same origin;
+a redirect anywhere else fails the check.
+
+`resolve_liveware_path()` returns the `current.json` binary only after its
+SHA-256 matches the recorded one (memoized by file identity). It resolves
+afresh on each call, so a switch never replaces a CLI command that is already
+running. A `.install.lock` file serializes checks across processes. A process
+that exits mid-download leaves its temporary file behind; the next check
+deletes such leftovers (including those of older plugin releases) while
+holding the lock, before contacting the CDN. PATH
+`liveware` takes precedence and is neither verified nor modified.
+
+Failure handling:
+
+- A `version.txt` older than the current version is ignored with a warning
+  (no downgrade).
+- When the CDN is unreachable or a check fails, the cached current version
+  keeps working. Without a valid `current.json` the CLI is unavailable, and
+  the sample's retry ladder applies (below). The plugin never resolves
+  through the flat path from step 5; a flat binary left by an older plugin
+  release is only overwritten once a release is installed.
+- `CLAWCHAT_LIVEWARE_CLI_VERSION=v<x>.<y>.<z>` pins one release for
+  troubleshooting (unset by default). It skips `version.txt` and may go
+  below the cached version; an invalid value logs a warning and skips the
+  update. Logs record the version and SHA-256 of every switch.
+
+Trust model: the digest now comes from the same bucket as the binary, so it
+catches truncated or corrupted downloads, but not a compromised bucket or
+CDN. Someone who can replace both the binary and `SHA256SUMS` reaches every
+agent within 24 hours. A shipped digest used to make that impossible.
+Mitigations: HTTPS to one fixed host, no cross-host redirects, no downgrade,
+version and digest in the logs, and publisher-side write control on the
+bucket. Signing `SHA256SUMS` with a key shipped in the plugin would restore
+the stronger guarantee; that is up to the CLI publisher.
 
 ### Retryable blockers vs. real opt-outs
 

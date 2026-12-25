@@ -12,7 +12,7 @@ def test_older_managed_liveware_skill_is_reseeded_on_load():
     skill_id = 'clawchat-liveware'
     bundled = skill_update.bundled_skills_dir() / skill_id / 'SKILL.md'
     version = skill_update.skill_version(bundled)
-    assert version == '1.3.2'
+    assert version == '1.3.3'
     assert skill_update.is_version_older('1.3.1', version)
     managed = skill_update.managed_skill_path(skill_id)
     assert managed.is_relative_to(Path(os.environ['HERMES_HOME']))
@@ -40,7 +40,7 @@ def test_bundled_liveware_manifest_matches_raw_skill_bytes():
     manifest = json.loads((skills / 'manifest.json').read_bytes())
     entry = manifest['skills']['hermes']['clawchat-liveware']
     assert 'clawchat_list_apps()' in raw.decode('utf-8')
-    assert entry['version'] == skill_update.skill_version(bundled) == '1.3.2'
+    assert entry['version'] == skill_update.skill_version(bundled) == '1.3.3'
     assert entry['sha256'] == hashlib.sha256(raw).hexdigest()
     assert entry['bytes'] == len(raw)
 
@@ -93,3 +93,24 @@ def test_bundled_snapshot_versions_match_their_manifest():
         raw = (skills / skill_id / 'SKILL.md').read_bytes()
         assert skill_update.skill_version(skills / skill_id / 'SKILL.md') == entry['version'], skill_id
         assert hashlib.sha256(raw).hexdigest() == entry['sha256'], skill_id
+
+
+def test_bundled_liveware_skill_keeps_safe_upload_guidance():
+    bundled = skill_update.bundled_skills_dir() / 'clawchat-liveware' / 'SKILL.md'
+    text = ' '.join(bundled.read_text(encoding='utf-8').split())
+    section = text.split('## Safe file uploads')[1].split('## Notes')[0]
+    for needle in (
+        'ClawChat provides no upload API or bridge',
+        'not `bind-static`',
+        '≤ 20 MB and ≤ 120 s',
+        'resume from the first missing chunk',
+        'returns 401 mid-upload',
+        'Enforce your own size limit on the server before reading the whole body',
+        'magic bytes',
+        'generate your own storage name',
+        '`Content-Disposition: attachment`',
+        '`X-Content-Type-Options: nosniff`',
+        'whole tree',
+        '`capture`',
+    ):
+        assert needle in section

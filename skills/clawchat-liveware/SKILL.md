@@ -1,6 +1,6 @@
 ---
 name: clawchat-liveware
-version: 1.3.2
+version: 1.3.3
 description: Use when the user wants to expose this agent's local web service to the public internet via the liveware CLI and make it appear as an app in their ClawChat chat with this agent. Covers logging in to liveware with the ClawChat account, creating a liveware app, binding a tunnel to a local port, registering the public URL to ClawChat, restricting who may open each app, and fully unregistering and deleting an app.
 ---
 
@@ -230,6 +230,30 @@ Pass user ids exactly as the owner supplies them or as observed server-side from
 `X-User-Id` / `X-Clawchat-User-Id`. Never guess an id or apply one app's permission request
 to another app. If the CLI rejects the change, relay the error and stop; do not edit
 liveware config files or call ClawChat APIs as a workaround.
+
+## Safe file uploads
+
+A page may let the viewer upload files, but ClawChat provides no upload API or bridge. Build
+it as an ordinary web upload:
+
+- Use a plain `<input type=file>` (add `multiple`, `accept`, `webkitdirectory` as needed)
+  and POST `multipart/form-data` to your own app's origin.
+- Serve uploads with an http upstream (`tunnel bind`), not `bind-static`: static hosting
+  cannot receive POSTs.
+- Keep each request ≤ 20 MB and ≤ 120 s (the platform gateway limit). Split larger files
+  into chunks, one request per chunk, and let the page resume from the first missing chunk.
+- If a request returns 401 mid-upload, reload the page so the user signs in again, then
+  resume from the first missing chunk.
+- Enforce your own size limit on the server before reading the whole body.
+- Detect the type from the content (magic bytes), not from the filename or the
+  `Content-Type` header.
+- Never trust the filename: generate your own storage name; never use it in a path or a
+  shell command.
+- Never execute, import or render uploaded content as code or HTML; serve it back with
+  `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+- A chosen folder hands over the whole tree: show the user what was received.
+- On Android, `capture` shows the camera only if ClawChat already has camera permission;
+  always accept a picked file as well.
 
 ## Notes
 

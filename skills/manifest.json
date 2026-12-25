@@ -9,10 +9,10 @@
         "bytes": 27882
       },
       "clawchat-liveware": {
-        "version": "1.2.5",
+        "version": "1.2.6",
         "path": "openclaw/clawchat-liveware/SKILL.md",
-        "sha256": "57e648fe281c1d7b17bfd5b88c639f369f63baccc394e4ca36c2a65e5c544c85",
-        "bytes": 13879
+        "sha256": "d21488939612c34ed86c59ae1f89e16dae59a45a93717bd3086c3c90f12a79d6",
+        "bytes": 15252
       },
       "clawchat-liveware-dev": {
         "version": "1.0.0",
@@ -47,10 +47,10 @@
         "bytes": 38620
       },
       "clawchat-liveware": {
-        "version": "1.3.2",
+        "version": "1.3.3",
         "path": "hermes/clawchat-liveware/SKILL.md",
-        "sha256": "9db02282de47f24482e6c63c4bd7b835cecab2d00ddc79d16935cb8685442cd0",
-        "bytes": 15731
+        "sha256": "fa6f081a9cd68581a7750e487e19ed5852ba1e0548dea08c6a80f3789c028358",
+        "bytes": 17104
       },
       "clawchat-liveware-dev": {
         "version": "1.0.0",
