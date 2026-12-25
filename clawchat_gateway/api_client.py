@@ -55,6 +55,8 @@ REFRESH_CODE_SUCCESS = 0
 REFRESH_CODE_INVALID_REFRESH = 10003  # not found / revoked / expired / device mismatch
 REFRESH_CODE_BAD_REQUEST = 400  # bad body / missing or oversized device id
 REFRESH_CODE_INTERNAL = 1  # server internal error (no rotation committed)
+# Optional ``data.reason`` carried on a ``10003`` permanent refresh error.
+REFRESH_REASON_ACCOUNT_DELETED = "account_deleted"
 
 # POST /v1/agents/connect envelope code for "the supplied user_id matches no
 # agent". Servers that predate the stale-user_id fallback return this instead of
@@ -1255,12 +1257,19 @@ class ClawChatApiClient:
             return RefreshResult(access_token=access_token, refresh_token=new_refresh_token)
         if code == REFRESH_CODE_INVALID_REFRESH:
             # PERMANENT: invalid refresh token (revoked / expired / device mismatch).
+            raw_data = payload.get("data") if isinstance(payload, dict) else None
+            data = None
+            if isinstance(raw_data, dict):
+                raw_reason = raw_data.get("reason")
+                if type(raw_reason) is str and raw_reason == REFRESH_REASON_ACCOUNT_DELETED:
+                    data = {"reason": REFRESH_REASON_ACCOUNT_DELETED}
             raise ClawChatApiError(
                 "auth",
                 msg or "refresh token invalid",
                 status=status,
                 path="/v1/auth/refresh",
                 code=code,
+                data=data,
             )
         if code == REFRESH_CODE_BAD_REQUEST:
             # PERMANENT (client bug): bad body / missing or oversized device id.
@@ -1572,6 +1581,24 @@ def is_permanent_refresh_error(exc: ClawChatApiError) -> bool:
         code == REFRESH_CODE_INVALID_REFRESH
         or (code == REFRESH_CODE_BAD_REQUEST and exc.status in (None, 200))
     )
+
+
+def refresh_error_reason(exc: ClawChatApiError) -> str | None:
+    """Return the recognized permanent refresh reason for code 10003, or None.
+
+    Only numeric ``code == 10003`` carries a recognized ``data.reason``; any
+    other code, non-object ``data``, non-string value, or unknown string
+    returns ``None`` so callers preserve default permanent-logout behavior.
+    """
+    if normalize_refresh_code(exc.code) != REFRESH_CODE_INVALID_REFRESH:
+        return None
+    data = exc.data
+    if not isinstance(data, dict):
+        return None
+    reason = data.get("reason")
+    if type(reason) is str and reason == REFRESH_REASON_ACCOUNT_DELETED:
+        return REFRESH_REASON_ACCOUNT_DELETED
+    return None
 
 
 def _refresh_outcome_unknown(exc: ClawChatApiError) -> bool:

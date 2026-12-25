@@ -379,6 +379,10 @@ END;
 CREATE INDEX clawchat_history_position_chat ON clawchat_history_positions(account_id,chat_id);
 """
 
+REVOKED_REFRESH_REASON_SCHEMA = """
+ALTER TABLE revoked_refresh_tokens ADD COLUMN reason TEXT;
+"""
+
 
 def refresh_token_fingerprint(refresh_token: str) -> str:
     """Fingerprint the credential as submitted to the refresh endpoint."""
@@ -404,6 +408,7 @@ MIGRATIONS = [
     (16, "tool_request_notice_claims", TOOL_REQUEST_NOTICE_CLAIMS_SCHEMA),
     (17, "history_state", HISTORY_STATE_SCHEMA),
     (18, "history_positions", HISTORY_POSITIONS_SCHEMA),
+    (19, "revoked_refresh_reason", REVOKED_REFRESH_REASON_SCHEMA),
 ]
 
 # Lookup behind ClawChatStore.find_seen_message_in_chat: a real chat message
@@ -1526,16 +1531,20 @@ class ClawChatStore:
 
     def mark_revoked_refresh_token(
         self, *, platform: str, account_id: str, refresh_token: str,
+        reason: str | None = None,
     ) -> bool:
         fingerprint = refresh_token_fingerprint(refresh_token)
+        stored_reason = reason if type(reason) is str and reason else None
 
         def write(conn: sqlite3.Connection) -> bool:
             conn.execute(
                 """INSERT INTO revoked_refresh_tokens
-                   (platform, account_id, fingerprint, rejected_at) VALUES (?, ?, ?, ?)
+                   (platform, account_id, fingerprint, rejected_at, reason) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(platform, account_id) DO UPDATE SET
-                   fingerprint = excluded.fingerprint, rejected_at = excluded.rejected_at""",
-                (platform, account_id, fingerprint, _now_ms()),
+                   fingerprint = excluded.fingerprint,
+                   rejected_at = excluded.rejected_at,
+                   reason = excluded.reason""",
+                (platform, account_id, fingerprint, _now_ms(), stored_reason),
             )
             return True
 
@@ -1556,6 +1565,29 @@ class ClawChatStore:
                 (platform, account_id),
             ).fetchone()
             return str(row[0]) if row else None
+        finally:
+            conn.close()
+
+    def get_revoked_refresh_reason(
+        self, *, platform: str, account_id: str, read_only: bool = False,
+    ) -> str | None:
+        if not read_only:
+            self.initialize()
+        if self._disabled:
+            raise RuntimeError("ClawChat revoked-refresh guard unavailable")
+        conn = (sqlite3.connect(self.db_path.expanduser().resolve().as_uri() + "?mode=ro", uri=True)
+                if read_only else sqlite3.connect(self.db_path))
+        try:
+            try:
+                row = conn.execute(
+                    "SELECT reason FROM revoked_refresh_tokens WHERE platform = ? AND account_id = ?",
+                    (platform, account_id),
+                ).fetchone()
+            except sqlite3.OperationalError as exc:
+                if read_only and "no such column" in str(exc).lower():
+                    return None
+                raise
+            return str(row[0]) if row and row[0] is not None else None
         finally:
             conn.close()
 
