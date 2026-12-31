@@ -274,8 +274,9 @@ each segment with fixed word lists; it never matches on "contains".
 - **Affirm**: every segment is a known yes ("更新", "好的，更新"). Applies the request.
 - **Deny**: every segment is a known no ("别更新", "暂不更新", "不用了，谢谢"). Clears
   the request, so a later "好的" applies nothing.
-- **Ambiguous**: questions (any `?` / `？`), mixed answers and everything else. The
-  message goes to the model and the request stays pending until its TTL.
+- **Ambiguous**: questions (any `?` / `？`), mixed answers and everything else,
+  including "是" / "要", which often answer another question. The message goes to
+  the model and the request stays pending until its TTL.
 
 Expected results are pinned in `tests/fixtures/skill_consent_vectors.json`.
 

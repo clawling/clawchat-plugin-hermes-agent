@@ -865,12 +865,13 @@ def clear_host_skills_index_cache() -> None:
 
 # Whole replies, already normalized (lowercase, no whitespace or apostrophes).
 # Matching is exact per segment, never "contains": 「不更新」 contains 「更新」.
+# 「是」 / 「要」 are left out: they often answer some other question from the agent.
 # Keep in step with the OpenClaw plugin and tests/fixtures/skill_consent_vectors.json.
 _AFFIRM_EXACT = {
     "更新", "更新吧", "更新一下", "帮我更新", "帮我更新一下", "请更新", "要更新", "我要更新", "现在更新", "立即更新",
     "马上更新", "可以更新", "好的更新", "ok更新", "确认", "确认更新", "我确认", "确定", "确定更新", "同意",
     "同意更新", "我同意", "升级", "升级吧", "确认升级", "同意升级", "可以升级", "好", "好的", "好的好的", "好啊",
-    "行", "可以", "可以的", "可以啊", "是", "是的", "要", "yes", "y", "ok", "okay", "sure",
+    "行", "可以", "可以的", "可以啊", "yes", "y", "ok", "okay", "sure",
     "update", "confirm",
 }
 _DENY_EXACT = {

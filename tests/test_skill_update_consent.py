@@ -141,15 +141,16 @@ async def test_refusal_clears_pending_before_followup_affirm(
     consent_harness.send_owner_text.assert_awaited_once()
 
 
-async def test_ambiguous_question_keeps_pending_until_confirmed(
-    consent_harness, tmp_path
+@pytest.mark.parametrize("reply", ["更新了什么", "是", "是的", "要"])
+async def test_ambiguous_reply_keeps_pending_until_confirmed(
+    consent_harness, tmp_path, reply: str
 ) -> None:
     pending = _sample_pending()
     skill_update.write_pending(pending)
     assert skill_update.pending_path().is_relative_to(tmp_path)
 
     question_consumed = await consent_harness.adapter._maybe_consume_skill_update_consent(
-        _owner_dm("更新了什么")
+        _owner_dm(reply)
     )
     assert question_consumed is False
     assert consent_harness.adapter._pending_skill_update == pending
