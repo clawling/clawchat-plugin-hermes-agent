@@ -250,6 +250,7 @@ tests/*
 !tests/fixtures/
 tests/fixtures/*
 !tests/fixtures/history_budget_vectors.json
+!tests/fixtures/skill_consent_vectors.json
 # atomic_file pins sync ordering, private permissions and rollback-safe publication.
 !tests/test_atomic_file.py
 # state_lock serializes state mutations across threads and processes.
@@ -430,3 +431,5 @@ CLAUDE.md
 !tests/test_business_401_refresh.py
 # Local SQLite initialization retries in the background, publishes gateway status, and recovers runtime state.
 !tests/test_database_recovery.py
+# Skill-update consent: only a whole-reply yes applies files; refusals clear the request.
+!tests/test_skill_update_consent.py
