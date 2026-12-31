@@ -863,69 +863,56 @@ def clear_host_skills_index_cache() -> None:
 
 # --- Owner-consent classification -------------------------------------------
 
+# Whole replies, already normalized (lowercase, no whitespace or apostrophes).
+# Matching is exact per segment, never "contains": 「不更新」 contains 「更新」.
+# 「是」 / 「要」 are left out: they often answer some other question from the agent.
+# Keep in step with the OpenClaw plugin and tests/fixtures/skill_consent_vectors.json.
 _AFFIRM_EXACT = {
-    "更新",
-    "好",
-    "好的",
-    "确认",
-    "确定",
-    "同意",
-    "是",
-    "升级",
-    "可以",
-    "要",
-    "yes",
-    "y",
-    "ok",
-    "okay",
-    "sure",
-    "update",
-    "confirm",
+    "更新", "更新吧", "更新一下", "帮我更新", "帮我更新一下", "请更新", "要更新", "我要更新", "现在更新", "立即更新",
+    "马上更新", "可以更新", "好的更新", "ok更新", "确认", "确认更新", "我确认", "确定", "确定更新", "同意",
+    "同意更新", "我同意", "升级", "升级吧", "确认升级", "同意升级", "可以升级", "好", "好的", "好的好的", "好啊",
+    "行", "可以", "可以的", "可以啊", "yes", "y", "ok", "okay", "sure",
+    "update", "confirm",
 }
 _DENY_EXACT = {
-    "取消",
-    "不",
-    "否",
-    "不要",
-    "不用",
-    "拒绝",
-    "算了",
-    "no",
-    "n",
-    "cancel",
-    "deny",
-    "skip",
+    "取消", "取消吧", "取消更新", "取消升级", "不", "不了", "否", "不要", "不要了", "不要更新", "不要升级",
+    "不用", "不用了", "不用更新", "不用升级", "不必", "不必了", "不需要", "不需要更新", "不需要升级", "不想更新",
+    "不想升级", "不更新", "不更新了", "我不更新", "不升级", "不升级了", "不同意", "我不同意", "不同意更新", "不可以",
+    "不可以更新", "不行", "不好", "别", "别了", "别更新", "别更新了", "别升级", "別更新", "先不", "先不要",
+    "先不用", "先不更新", "先不升级", "先别", "先别更新", "先别升级", "先別更新", "暂不", "暂不更新", "暂不升级",
+    "暫不更新", "暂时不", "暂时不要", "暂时不用", "暂时不更新", "暂时不升级", "现在不更新", "今天不更新", "以后再说",
+    "以后再更新", "以后再升级", "下次再说", "下次再更新", "晚点再说", "晚点再更新", "拒绝", "拒绝更新", "算了",
+    "算了吧", "忽略", "跳过", "no", "n", "nope", "notok", "notnow", "noupdate",
+    "dontupdate", "donotupdate", "cancel", "deny", "skip",
+}
+# Courtesy segments that carry no answer of their own (「不用了，谢谢」).
+_POLITE_EXACT = {
+    "谢谢", "谢谢你", "thanks", "thankyou",
 }
 
-# Punctuation/whitespace trimmed when normalizing a short reply.
-_STRIP_CHARS = " \t\r\n。.!！?？,，、~～;；:：\"'「」“”()（）"
-
-
-def _normalize_consent(text: str) -> str:
-    return str(text or "").strip().strip(_STRIP_CHARS).strip().lower()
+_CONSENT_SEPARATORS = re.compile(r"""[\r\n。.!！,，、~～;；:：…·"“”「」『』()（）【】\[\]]+""")
+_CONSENT_IGNORED = re.compile(r"[\s'‘’]+")
 
 
 def classify_consent(text: str) -> str:
     """Conservatively classify an owner reply as affirm / deny / ambiguous.
 
-    Only a short, unambiguous reply counts as consent. Anything long or mixed is
-    treated as ``ambiguous`` so it is NOT consumed and flows to the normal LLM.
+    The reply is split on punctuation, and every segment must be a known answer
+    of the same polarity. Questions, mixed answers and anything unrecognized are
+    ``ambiguous``, so they are NOT consumed and flow to the normal LLM.
     """
-    normalized = _normalize_consent(text)
-    if not normalized:
+    normalized = str(text or "").lower()
+    if "?" in normalized or "？" in normalized:
         return "ambiguous"
-    if normalized in _DENY_EXACT:
-        return "deny"
-    if normalized in _AFFIRM_EXACT:
+    segments = {
+        _CONSENT_IGNORED.sub("", part) for part in _CONSENT_SEPARATORS.split(normalized)
+    } - _POLITE_EXACT - {""}
+    if not segments:
+        return "ambiguous"
+    if segments <= _AFFIRM_EXACT:
         return "affirm"
-    # Short replies that clearly contain exactly one polarity keyword.
-    if len(normalized) <= 8:
-        has_affirm = any(k in normalized for k in _AFFIRM_EXACT if len(k) >= 2)
-        has_deny = any(k in normalized for k in _DENY_EXACT if len(k) >= 2)
-        if has_affirm and not has_deny:
-            return "affirm"
-        if has_deny and not has_affirm:
-            return "deny"
+    if segments <= _DENY_EXACT:
+        return "deny"
     return "ambiguous"
 
 

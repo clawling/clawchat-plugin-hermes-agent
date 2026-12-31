@@ -50,7 +50,7 @@ that follows — from succeeding.
 | 2. Trigger: server sends a content-free `notify.signal` with `payload.type == "clawchat.skill.update.check"` | ClawChat server | `adapter.py::_on_notify_signal` → `_spawn_skill_update_check` |
 | 3. Check: fetch the official manifest (hardcoded base — the signal never carries a URL); for every manifest entry, hash the *local* managed `SKILL.md` bytes and compare to the entry's `sha256` — any mismatch (including a missing local file) is reported as an update to converge; separately, walk `removed[hermes]` and report a removal for every tombstoned id that is locally installed and not bundled | Plugin (background task) | `skill_update.check_skill_update` |
 | 4. Consent: message the owner's direct chat (`_owner_direct_chat_id`, the activation conversation) with one combined prompt covering both updates and removals, and persist one pending record (30 min TTL) | Plugin | `adapter.py::build_skill_update_prompt`; `skill_update.write_pending` |
-| 5. Apply: on an unambiguous owner "更新"-style reply, apply updates and removals in the same try — updates: download each `SKILL.md`, verify size + sha256 + frontmatter (`name == skill id`, `version == manifest version`), then atomically overwrite the managed copy and update the local manifest (skill already converged on disk → skipped); removals: delete the managed `SKILL.md` and drop its local manifest entry — then send one combined ack | Plugin (consent gate runs before the LLM) | `adapter.py::_maybe_consume_skill_update_consent`; `skill_update.apply_skill_update`, `skill_update.apply_skill_removal` |
+| 5. Apply: on an unambiguous owner "更新"-style reply (see [Owner replies](#owner-replies)), apply updates and removals in the same try — updates: download each `SKILL.md`, verify size + sha256 + frontmatter (`name == skill id`, `version == manifest version`), then atomically overwrite the managed copy and update the local manifest (skill already converged on disk → skipped); removals: delete the managed `SKILL.md` and drop its local manifest entry — then send one combined ack | Plugin (consent gate runs before the LLM) | `adapter.py::_maybe_consume_skill_update_consent`; `skill_update.apply_skill_update`, `skill_update.apply_skill_removal` |
 | 6. Take effect: registered paths are the managed copies, writes are in-place atomic replaces (never delete-then-write) so an update is visible on the next `skill_view` with no restart; a removal instead deletes the registered path, so the host lazily treats the registration as stale — no client-side unregister call exists or is needed | Hermes host | `skill_update.atomic_write_text`; registration below |
 
 The managed (writable) skills root is `$HERMES_HOME/clawchat-skills/`
@@ -265,6 +265,20 @@ same files are indexed as external skills under their bare names.
 - Hot-registration failures are per-skill logged-and-skipped so a bad skill
   cannot break the consent flow; seed failures fall back to the read-only
   bundled path so the skill mechanism can never break plugin load.
+
+## Owner replies
+
+`skill_update.classify_consent` splits the reply on punctuation and compares
+each segment with fixed word lists; it never matches on "contains".
+
+- **Affirm**: every segment is a known yes ("更新", "好的，更新"). Applies the request.
+- **Deny**: every segment is a known no ("别更新", "暂不更新", "不用了，谢谢"). Clears
+  the request, so a later "好的" applies nothing.
+- **Ambiguous**: questions (any `?` / `？`), mixed answers and everything else,
+  including "是" / "要", which often answer another question. The message goes to
+  the model and the request stays pending until its TTL.
+
+Expected results are pinned in `tests/fixtures/skill_consent_vectors.json`.
 
 ## Parity with the OpenClaw plugin
 
