@@ -154,6 +154,14 @@ these ungranted calls on the spot; a group's approval goes to the owner.
 See [rule resolution](tool-grants.md#rule-resolution-and-all-tools) and the
 [audited routing boundary](#cross-session-routing-and-known-limits) for grant precedence and limits.
 
+Hermes loads plugins with a home override active, while its own turns run without
+one. `register(ctx)` therefore imports the host's `tools.approval` with the override
+lifted before anything else, then restores it. Otherwise the plugin's guard would
+trigger that import inside the override, the host would file the saved
+`command_allowlist` under the wrong home, and every "always" approval would be asked
+again after each restart. This grants nothing new: a routed profile still reads its
+own list, and per-person grants are unaffected.
+
 Hermes ignores an exception from either layer and then *opens up* (all
 platform tools; the hook skipped), so both fail closed: an override that
 cannot work out the platform toolset narrows the turn to the plugin's own
